@@ -10,6 +10,7 @@ import (
 	"hash"
 	"io"
 	"strings"
+	"sync/atomic"
 
 	"github.com/psanford/wormhole-william/internal/crypto"
 	"github.com/psanford/wormhole-william/rendezvous"
@@ -24,6 +25,8 @@ func (c *Client) Receive(ctx context.Context, code string) (fr *IncomingMessage,
 	appID := c.appID()
 	rc := rendezvous.NewClient(c.url(), sideID, appID)
 
+	var clientProto *clientProtocol
+
 	defer func() {
 		mood := rendezvous.Errory
 		if returnErr == nil {
@@ -33,7 +36,9 @@ func (c *Client) Receive(ctx context.Context, code string) (fr *IncomingMessage,
 		} else if returnErr == errDecryptFailed {
 			mood = rendezvous.Scary
 		}
-		rc.Close(ctx, mood)
+		// The sender may be waiting for us, for our answer to its
+		// offer for one.
+		closeRendezvous(ctx, rc, mood, tellPeerOfFailure(clientProto, returnErr, "receiver"))
 	}()
 
 	_, err := rc.Connect(ctx)
@@ -50,7 +55,7 @@ func (c *Client) Receive(ctx context.Context, code string) (fr *IncomingMessage,
 		return nil, err
 	}
 
-	clientProto := newClientProtocol(ctx, rc, sideID, appID)
+	clientProto = newClientProtocol(ctx, rc, sideID, appID)
 
 	err = clientProto.WritePake(ctx, code)
 	if err != nil {
@@ -95,7 +100,14 @@ func (c *Client) Receive(ctx context.Context, code string) (fr *IncomingMessage,
 	if err != nil {
 		return nil, err
 	}
-	defer collector.close()
+	// For a file offer the collector is kept after this returns: while the
+	// transfer is being set up it is how the sender's failure is heard.
+	keepCollector := false
+	defer func() {
+		if !keepCollector {
+			collector.close()
+		}
+	}()
 
 	var offer offerMsg
 	err = collector.waitFor(&offer)
@@ -117,7 +129,7 @@ func (c *Client) Receive(ctx context.Context, code string) (fr *IncomingMessage,
 			return nil, err
 		}
 
-		rc.Close(ctx, rendezvous.Happy)
+		closeRendezvous(ctx, rc, rendezvous.Happy, nil)
 
 		text := *offer.Message
 		fr.TransferBytes = len(text)
@@ -150,6 +162,14 @@ func (c *Client) Receive(ctx context.Context, code string) (fr *IncomingMessage,
 		return nil, errors.New("got non-file transfer offer")
 	}
 
+	if fr.TransferBytes64 < 0 {
+		// The size is the sender's claim, and everything downstream
+		// counts towards it.
+		errStr := "invalid offer: negative size"
+		clientProto.WriteAppData(ctx, &genericMessage{Error: &errStr})
+		return nil, errors.New(errStr)
+	}
+
 	var gotTransitMsg transitMsg
 	err = collector.waitFor(&gotTransitMsg)
 	if err != nil {
@@ -171,42 +191,49 @@ func (c *Client) Receive(ctx context.Context, code string) (fr *IncomingMessage,
 		return nil, err
 	}
 
-	reject := func() (initErr error) {
-		defer func() {
-			mood := rendezvous.Errory
-			if returnErr == nil {
-				mood = rendezvous.Happy
-			} else if returnErr == errDecryptFailed {
-				mood = rendezvous.Scary
-			}
-			rc.Close(ctx, mood)
-		}()
+	reject := func() error {
+		defer collector.close()
+
+		// The caller's context may already be cancelled, and the sender
+		// should hear of the rejection all the same; but a server that
+		// does not answer must not keep the caller here for ever. One
+		// limit covers the message and the goodbye.
+		byeCtx, cancel := context.WithTimeout(context.Background(), goodbyeTimeout)
+		defer cancel()
 
 		var errStr = "transfer rejected"
-		answer := &genericMessage{
+		err := clientProto.WriteAppData(byeCtx, &genericMessage{
 			Error: &errStr,
-		}
-		ctx := context.Background()
+		})
 
-		err = clientProto.WriteAppData(ctx, answer)
+		mood := rendezvous.Happy
 		if err != nil {
-			return err
+			mood = rendezvous.Errory
 		}
+		rc.Close(byeCtx, mood)
 
-		return nil
+		return err
 	}
 
 	// defer actually sending the "ok" message until
 	// the caller does a read on the IncomingMessage object.
 	acceptAndInitialize := func() (initErr error) {
+		defer collector.close()
 		defer func() {
-			mood := rendezvous.Errory
-			if returnErr == nil {
-				mood = rendezvous.Happy
-			} else if returnErr == errDecryptFailed {
-				mood = rendezvous.Scary
+			mood := rendezvous.Happy
+			var tell func(context.Context)
+			if initErr != nil {
+				mood = rendezvous.Errory
+				// We could not answer, or said "ok" and then could not
+				// connect, or were cancelled. Either way the sender is
+				// waiting, for the answer or for a connection, and has
+				// to be told that it is not coming; it used to be left
+				// waiting for ever. This holds even when sending the
+				// answer failed: it may have reached the sender all
+				// the same.
+				tell = tellPeerOfFailure(clientProto, initErr, "receiver")
 			}
-			rc.Close(ctx, mood)
+			closeRendezvous(ctx, rc, mood, tell)
 		}()
 
 		answer := &genericMessage{
@@ -214,28 +241,56 @@ func (c *Client) Receive(ctx context.Context, code string) (fr *IncomingMessage,
 				FileAck: "ok",
 			},
 		}
-		ctx := context.Background()
+		// Cancelling the caller's context stops the answer being sent
+		// and the connection attempts. The answer used to be sent under
+		// a context of its own, which nothing could interrupt when the
+		// server did not confirm it.
+		connectCtx := ctx
 
-		err = clientProto.WriteAppData(ctx, answer)
+		err = clientProto.WriteAppData(connectCtx, answer)
 		if err != nil {
 			return err
 		}
 
-		conn, err := transport.connectDirect(&gotTransitMsg)
-		if err != nil {
-			return err
-		}
+		// While we try to connect, the sender may give up, and say so
+		// over the mailbox. Without this we kept trying a sender that
+		// had gone until the attempts timed out.
+		tryCtx, stopTrying := context.WithCancelCause(connectCtx)
+		defer stopTrying(nil)
+		go func() {
+			var never answerMsg
+			err := collector.waitFor(&never)
+			var fromPeer *peerError
+			if errors.As(err, &fromPeer) {
+				stopTrying(err)
+			}
+		}()
 
-		if conn == nil {
-			conn, err = transport.connectViaRelay(&gotTransitMsg)
+		conn, err := transport.connect(tryCtx, &gotTransitMsg)
+		if err != nil || conn == nil {
+			if ctxErr := connectCtx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			var fromPeer *peerError
+			if cause := context.Cause(tryCtx); errors.As(cause, &fromPeer) {
+				return cause
+			}
 			if err != nil {
 				return err
 			}
-		}
-
-		if conn == nil {
 			return errors.New("failed to establish connection")
 		}
+		if err := connectCtx.Err(); err != nil {
+			// cancelled just as the connection was made
+			conn.Close()
+			return err
+		}
+
+		// Cancelling the caller's context closes the connection, which is
+		// what interrupts a Read that is waiting on a stalled sender.
+		fr.stopCloseOnCancel = context.AfterFunc(connectCtx, func() {
+			conn.Close()
+		})
 
 		cryptor := newTransportCryptor(conn, transitKey, "transit_record_sender_key", "transit_record_receiver_key")
 
@@ -246,6 +301,18 @@ func (c *Client) Receive(ctx context.Context, code string) (fr *IncomingMessage,
 
 	fr.initializeTransfer = acceptAndInitialize
 	fr.rejectTransfer = reject
+
+	// A caller that is cancelled before it has read or rejected never
+	// reaches either of those, and they are what close the rendezvous
+	// connection.
+	fr.stopAbandon = context.AfterFunc(ctx, func() {
+		if fr.claimed.CompareAndSwap(false, true) {
+			// The sender is waiting for an answer to its offer.
+			collector.close()
+			closeRendezvous(ctx, rc, rendezvous.Errory, tellPeerOfFailure(clientProto, ctx.Err(), "receiver"))
+		}
+	})
+	keepCollector = true
 
 	return fr, nil
 }
@@ -297,11 +364,26 @@ type IncomingMessage struct {
 	cryptor   *transportCryptor
 	buf       []byte
 	readCount int64
+	// recvCount is the number of bytes received from the sender, of which
+	// readCount have been handed to the caller.
+	recvCount int64
 	sha256    hash.Hash
+
+	ackOnEOF bool
+
+	// claimed is set by whichever comes first: the first Read, Reject,
+	// or the cancellation of the context before either. That one owns
+	// the rendezvous connection from then on.
+	claimed     atomic.Bool
+	stopAbandon func() bool
 
 	readErr error
 
 	ctx context.Context
+	// stopCloseOnCancel detaches the transit connection from ctx. It is
+	// called when the transfer ends, so that a long-lived context does not
+	// keep a reference to every connection it ever carried.
+	stopCloseOnCancel func() bool
 }
 
 // Read the decrypted contents sent to this client.
@@ -343,9 +425,28 @@ func (f *IncomingMessage) Reject() error {
 	}
 
 	f.transferInitialized = true
-	f.rejectTransfer()
+	// A Read after this has nothing to read from.
+	f.readErr = errors.New("the transfer was rejected")
 
-	return nil
+	if !f.claim() {
+		// The context was cancelled first, and the sender has been told
+		// that the receiver cancelled: the offer is declined either way.
+		return nil
+	}
+
+	return f.rejectTransfer()
+}
+
+// claim takes the transfer for the caller. It reports false when the
+// context was cancelled first and the transfer has been given up.
+func (f *IncomingMessage) claim() bool {
+	if !f.claimed.CompareAndSwap(false, true) {
+		return false
+	}
+	if f.stopAbandon != nil {
+		f.stopAbandon()
+	}
+	return true
 }
 
 func (f *IncomingMessage) readCrypt(p []byte) (int, error) {
@@ -355,33 +456,62 @@ func (f *IncomingMessage) readCrypt(p []byte) (int, error) {
 
 	if err := f.ctx.Err(); err != nil {
 		f.readErr = err
-		if f.cryptor != nil {
-			f.cryptor.Close()
-		}
+		f.endTransit()
 		return 0, err
 	}
 
 	if !f.transferInitialized {
 		f.transferInitialized = true
-		err := f.initializeTransfer()
+		var err error
+		if f.claim() {
+			err = f.initializeTransfer()
+		} else {
+			err = f.ctx.Err()
+		}
 		if err != nil {
+			// Remember it: a later Read must get this error again and
+			// not go on to use a transfer that was never set up.
+			f.readErr = err
+			return 0, err
+		}
+		if err := f.ctx.Err(); err != nil {
+			// Cancelled while the goodbye to the rendezvous server was
+			// under way, after the transit connection was made. The
+			// cancel has closed that connection. For an empty file no
+			// read would find that out, and the acknowledgement that
+			// cannot be sent would pass for a clean end.
+			f.readErr = err
+			f.endTransit()
 			return 0, err
 		}
 	}
 
-	// for empty files the sender doesn't send any records
-	// so we need to short circut the read and proceed straight
-	// to sending an "ok" ack
-	emptyFile := f.TransferBytes64 == 0
-
-	if len(f.buf) == 0 && !emptyFile {
+	// For an empty file the sender sends no records, so nothing is read
+	// and we go straight to the acknowledgement.
+	if len(f.buf) == 0 && f.recvCount < f.TransferBytes64 {
 		rec, err := f.cryptor.readRecord()
-		if err == io.EOF {
-			f.readErr = io.ErrUnexpectedEOF
-			return 0, f.readErr
-		} else if err != nil {
+		if err != nil {
+			f.endTransit()
+			if ctxErr := f.ctx.Err(); ctxErr != nil {
+				// The read failed because cancelling the context
+				// closed the connection: report the cause.
+				err = ctxErr
+			} else if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
 			f.readErr = err
 			return 0, err
+		}
+
+		f.recvCount += int64(len(rec))
+		if f.recvCount > f.TransferBytes64 {
+			// More than was offered. The size in the offer is what the
+			// user agreed to and what the caller sized things by; data
+			// beyond it is not delivered, and the transfer is not
+			// acknowledged.
+			f.endTransit()
+			f.readErr = fmt.Errorf("sender sent more than the %d bytes it offered", f.TransferBytes64)
+			return 0, f.readErr
 		}
 		f.buf = rec
 	}
@@ -390,7 +520,15 @@ func (f *IncomingMessage) readCrypt(p []byte) (int, error) {
 	f.buf = f.buf[n:]
 	f.readCount += int64(n)
 	f.sha256.Write(p[:n])
+
 	if f.readCount >= f.TransferBytes64 {
+		if f.ackOnEOF && (n > 0 || len(p) == 0) {
+			// These are the last bytes. The acknowledgement waits for
+			// the caller to come back, which it does once it has dealt
+			// with them.
+			return n, nil
+		}
+
 		f.readErr = io.EOF
 
 		sum := f.sha256.Sum(nil)
@@ -399,10 +537,47 @@ func (f *IncomingMessage) readCrypt(p []byte) (int, error) {
 			SHA256: hex.EncodeToString(sum),
 		}
 
+		// If this cannot be sent the sender reports a failure, but the
+		// data is all here, and the caller gets a clean end all the same.
 		msg, _ := json.Marshal(ack)
 		f.cryptor.writeRecord(msg)
-		f.cryptor.Close()
+		f.endTransit()
+
+		if n == 0 && len(p) > 0 {
+			return 0, io.EOF
+		}
 	}
 
 	return n, nil
+}
+
+// AckOnEOF changes when the sender is told that the transfer succeeded.
+//
+// By default the acknowledgement is sent by the Read call that returns the
+// last bytes of the file, before the caller has done anything with them. If
+// the caller then fails to store them, a full disk for example, the sender
+// has already been told that all is well.
+//
+// After AckOnEOF the acknowledgement is sent by the following Read call
+// instead, the one that reports the end of the data, as io.Copy and
+// io.ReadAll make. A caller that cannot store the data stops reading and
+// cancels the context passed to Receive; the sender then sees the transfer
+// fail.
+//
+// The caller must therefore read until Read reports io.EOF: one that stops
+// after the last byte never acknowledges the transfer, and the sender waits.
+//
+// It must be called before the first Read.
+func (f *IncomingMessage) AckOnEOF() {
+	f.ackOnEOF = true
+}
+
+// endTransit closes the transit connection and detaches it from the context.
+func (f *IncomingMessage) endTransit() {
+	if f.stopCloseOnCancel != nil {
+		f.stopCloseOnCancel()
+	}
+	if f.cryptor != nil {
+		f.cryptor.Close()
+	}
 }

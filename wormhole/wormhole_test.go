@@ -857,6 +857,8 @@ func TestDontHangOnDuplicateAddressHints(t *testing.T) {
 	origNonLocalhostAddresses := nonLocalhostAddresses
 	defer func() { nonLocalhostAddresses = origNonLocalhostAddresses }()
 
+	origDirectConnectTimeout := directConnectTimeout
+	defer func() { directConnectTimeout = origDirectConnectTimeout }()
 	directConnectTimeout = 100 * time.Millisecond
 
 	// stub nonLocalhostAddresses to return multiple of the same address
@@ -914,7 +916,10 @@ type testRelayServer struct {
 }
 
 func newTestRelayServer() *testRelayServer {
-	l, err := net.Listen("tcp", ":0")
+	// Not the wildcard address: the system may then hand out a port that
+	// another process is listening on at a loopback address, and the
+	// connections meant for this relay go to that process instead.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		panic(err)
 	}

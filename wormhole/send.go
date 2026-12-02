@@ -44,6 +44,15 @@ func (c *Client) SendText(ctx context.Context, msg string, opts ...SendOption) (
 		return "", nil, err
 	}
 
+	// Until the goroutine below takes over, a failure here is the last
+	// anyone sees of the connection.
+	started := false
+	defer func() {
+		if !started {
+			closeRendezvous(ctx, rc, rendezvous.Errory, nil)
+		}
+	}()
+
 	var pwStr string
 	if options.code == "" {
 		nameplate, err := rc.CreateMailbox(ctx)
@@ -68,6 +77,7 @@ func (c *Client) SendText(ctx context.Context, msg string, opts ...SendOption) (
 	clientProto := newClientProtocol(ctx, rc, sideID, appID)
 
 	ch := make(chan SendResult, 1)
+	started = true
 	go func() {
 		var returnErr error
 		defer func() {
@@ -78,7 +88,7 @@ func (c *Client) SendText(ctx context.Context, msg string, opts ...SendOption) (
 				mood = rendezvous.Scary
 			}
 
-			rc.Close(ctx, mood)
+			closeRendezvous(ctx, rc, mood, tellPeerOfFailure(clientProto, returnErr, "sender"))
 		}()
 
 		sendErr := func(err error) {
@@ -206,6 +216,15 @@ func (c *Client) sendFileDirectory(ctx context.Context, offer *offerMsg, r io.Re
 		return "", nil, err
 	}
 
+	// Until the goroutine below takes over, a failure here is the last
+	// anyone sees of the connection.
+	started := false
+	defer func() {
+		if !started {
+			closeRendezvous(ctx, rc, rendezvous.Errory, nil)
+		}
+	}()
+
 	var pwStr string
 	if options.code == "" {
 		nameplate, err := rc.CreateMailbox(ctx)
@@ -230,6 +249,7 @@ func (c *Client) sendFileDirectory(ctx context.Context, offer *offerMsg, r io.Re
 	clientProto := newClientProtocol(ctx, rc, sideID, appID)
 
 	ch := make(chan SendResult, 1)
+	started = true
 	go func() {
 		var returnErr error
 		defer func() {
@@ -240,7 +260,7 @@ func (c *Client) sendFileDirectory(ctx context.Context, offer *offerMsg, r io.Re
 				mood = rendezvous.Scary
 			}
 
-			rc.Close(ctx, mood)
+			closeRendezvous(ctx, rc, mood, tellPeerOfFailure(clientProto, returnErr, "sender"))
 		}()
 
 		sendErr := func(err error) {
@@ -303,8 +323,11 @@ func (c *Client) sendFileDirectory(ctx context.Context, offer *offerMsg, r io.Re
 			sendErr(err)
 			return
 		}
+		// Nothing else closes these when the transfer ends before a
+		// connection is accepted: the offer is rejected, or cancelled.
+		defer transport.close()
 
-		err = transport.listenRelay()
+		err = transport.listenRelay(ctx)
 		if err != nil {
 			sendErr(err)
 			return
@@ -352,8 +375,25 @@ func (c *Client) sendFileDirectory(ctx context.Context, offer *offerMsg, r io.Re
 			return
 		}
 
-		conn, err := transport.acceptConnection(ctx)
+		// While we wait for the receiver to connect, it may find that it
+		// cannot, or be cancelled, and say so over the mailbox. Nothing
+		// was listening for that, and the sender waited for ever.
+		acceptCtx, stopAccepting := context.WithCancelCause(ctx)
+		defer stopAccepting(nil)
+		go func() {
+			var late answerMsg
+			err := collector.waitFor(&late)
+			var fromPeer *peerError
+			if errors.As(err, &fromPeer) {
+				stopAccepting(err)
+			}
+		}()
+
+		conn, err := transport.acceptConnection(acceptCtx)
 		if err != nil {
+			if cause := context.Cause(acceptCtx); cause != nil && ctx.Err() == nil {
+				err = cause
+			}
 			sendErr(err)
 			return
 		}
@@ -375,21 +415,31 @@ func (c *Client) sendFileDirectory(ctx context.Context, offer *offerMsg, r io.Re
 			totalSize = offer.Directory.ZipSize
 		}
 
-		var cancel func()
-		ctx, cancel = context.WithCancel(ctx)
+		// Not ctx itself: the goodbye to the rendezvous server, deferred
+		// above, has to see whether the caller cancelled, and not this.
+		connCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 
 		go func() {
-			<-ctx.Done()
+			<-connCtx.Done()
 			conn.Close()
 		}()
 
 		for {
-			n, err := r.Read(recordSlice)
+			n, readErr := r.Read(recordSlice)
 			if n > 0 {
+				if progress+int64(n) > totalSize {
+					// The receiver was offered totalSize bytes and
+					// refuses more. Stop here, and say why; the
+					// receiver's refusal would reach us only as a
+					// closed connection.
+					sendErr(fmt.Errorf("the data is longer than the %d bytes that were offered", totalSize))
+					return
+				}
 				hasher.Write(recordSlice[:n])
-				err = cryptor.writeRecord(recordSlice[:n])
-				if err != nil {
+				// readErr is kept for below: a Read may return data
+				// and an error together.
+				if err := cryptor.writeRecord(recordSlice[:n]); err != nil {
 					sendErr(err)
 					return
 				}
@@ -398,12 +448,19 @@ func (c *Client) sendFileDirectory(ctx context.Context, offer *offerMsg, r io.Re
 					options.progressFunc(progress, totalSize)
 				}
 			}
-			if err == io.EOF {
+			if readErr == io.EOF {
 				break
-			} else if err != nil {
-				sendErr(err)
+			} else if readErr != nil {
+				sendErr(readErr)
 				return
 			}
+		}
+
+		if progress < totalSize {
+			// The receiver is waiting for the rest and would wait for
+			// ever, as we would for its acknowledgement.
+			sendErr(fmt.Errorf("the data ended after %d of the %d bytes that were offered", progress, totalSize))
+			return
 		}
 
 		respRec, err := cryptor.readRecord()

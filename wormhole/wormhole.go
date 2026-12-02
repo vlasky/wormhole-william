@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/psanford/wormhole-william/internal/crypto"
 	"github.com/psanford/wormhole-william/internal/gospake2"
@@ -119,6 +120,10 @@ func openAndUnmarshal(v interface{}, mb rendezvous.MailboxEvent, sharedKey []byt
 		return err
 	}
 
+	if len(nonceAndSealedMsg) < crypto.NonceSize {
+		// too short to hold even the nonce; splitNonce would panic
+		return errDecryptFailed
+	}
 	nonce, sealedMsg := splitNonce(nonceAndSealedMsg)
 
 	var openKey [32]byte
@@ -301,6 +306,7 @@ type msgCollector struct {
 
 	closeMu sync.Mutex
 	closed  bool
+	endErr  error
 	done    chan error
 }
 
@@ -326,7 +332,7 @@ func (c *msgCollector) closeWithErr(err error) {
 	defer c.closeMu.Unlock()
 	if !c.closed {
 		c.closed = true
-		c.done <- err
+		c.endErr = err
 		close(c.done)
 	}
 }
@@ -343,7 +349,11 @@ func (c *msgCollector) waitFor(msg collectable) error {
 	}
 
 	select {
-	case err := <-c.done:
+	case <-c.done:
+		// the same answer every time, whoever asks
+		c.closeMu.Lock()
+		err := c.endErr
+		c.closeMu.Unlock()
 		if err != nil {
 			return err
 		}
@@ -364,6 +374,15 @@ func (c *msgCollector) waitFor(msg collectable) error {
 	return nil
 }
 
+// peerError is an error the other side reported over the mailbox.
+type peerError struct {
+	msg string
+}
+
+func (e *peerError) Error() string {
+	return "TransferError: " + e.msg
+}
+
 type collectResult struct {
 	err    error
 	result collectable
@@ -374,7 +393,7 @@ type collectSubscription struct {
 	result     chan collectResult
 }
 
-func (c *msgCollector) collect(ch <-chan rendezvous.MailboxEvent) {
+func (c *msgCollector) collect(ctx context.Context, ch <-chan rendezvous.MailboxEvent) {
 	pendingMsgs := make(map[collectType]collectable)
 	waiters := make(map[collectType]*collectSubscription)
 
@@ -390,9 +409,46 @@ func (c *msgCollector) collect(ch <-chan rendezvous.MailboxEvent) {
 		}
 	}
 
+	// noMore is set once no further message can arrive: the rendezvous
+	// connection is gone, which is also what cancelling the context does
+	// to it. Whoever is waiting is
+	// told, and so is anyone who asks later, but a message that did arrive
+	// first is still handed out: the peer's answer must not be lost
+	// because the connection dropped right after delivering it.
+	var noMore error
+	stopReceiving := func(e error) {
+		noMore = e
+		ch = nil
+
+		for t, waiter := range waiters {
+			waiter.result <- collectResult{
+				err: e,
+			}
+
+			delete(waiters, t)
+		}
+	}
+
 	for {
+		if noMore != nil && len(pendingMsgs) == 0 {
+			// Nothing more can arrive and nothing is held for anyone:
+			// whoever asks from now on gets the error without this
+			// goroutine, which would otherwise stay until someone
+			// thought to close a collector they had finished with.
+			c.closeWithErr(noMore)
+			return
+		}
+
 		select {
 		case <-c.done:
+			// Whoever is still waiting has to be let go, or its
+			// goroutine stays for the life of the process.
+			for t, waiter := range waiters {
+				waiter.result <- collectResult{
+					err: errors.New("msgCollector closed"),
+				}
+				delete(waiters, t)
+			}
 			return
 		case sub := <-c.subscribe:
 			collectType := sub.collectMsg.Type()
@@ -402,6 +458,10 @@ func (c *msgCollector) collect(ch <-chan rendezvous.MailboxEvent) {
 					result: m,
 				}
 				delete(pendingMsgs, collectType)
+			} else if noMore != nil {
+				sub.result <- collectResult{
+					err: noMore,
+				}
 			} else {
 				if waiters[collectType] != nil {
 					sub.result <- collectResult{
@@ -413,12 +473,16 @@ func (c *msgCollector) collect(ch <-chan rendezvous.MailboxEvent) {
 			}
 		case gotMsg, ok := <-ch:
 			if !ok {
-				c.close()
-				return
+				err := ctx.Err()
+				if err == nil {
+					err = errors.New("rendezvous connection closed")
+				}
+				stopReceiving(err)
+				continue
 			}
 			if gotMsg.Error != nil {
-				errorResult(gotMsg.Error)
-				return
+				stopReceiving(gotMsg.Error)
+				continue
 			}
 
 			if _, err := strconv.Atoi(gotMsg.Phase); err != nil {
@@ -445,7 +509,7 @@ func (c *msgCollector) collect(ch <-chan rendezvous.MailboxEvent) {
 				t = collectAnswer
 				resultMsg = msg.Answer
 			} else if msg.Error != nil {
-				errorResult(fmt.Errorf("TransferError: %s", *msg.Error))
+				errorResult(&peerError{msg: *msg.Error})
 				return
 			} else {
 				continue
@@ -471,10 +535,17 @@ type clientProtocol struct {
 	sharedKey    []byte
 	phaseCounter int
 	ch           <-chan rendezvous.MailboxEvent
+	ctx          context.Context
 	rc           *rendezvous.Client
 	spake        *gospake2.SPAKE2
 	sideID       string
 	appID        string
+	// errorSent is set once an error message has been sent to the other
+	// side, which then needs no second one.
+	errorSent bool
+	// versionSent is set once our version message has gone out. The
+	// other side expects it before any numbered message.
+	versionSent bool
 }
 
 func newClientProtocol(ctx context.Context, rc *rendezvous.Client, sideID, appID string) *clientProtocol {
@@ -482,6 +553,7 @@ func newClientProtocol(ctx context.Context, rc *rendezvous.Client, sideID, appID
 
 	return &clientProtocol{
 		ch:     recvChan,
+		ctx:    ctx,
 		rc:     rc,
 		sideID: sideID,
 		appID:  appID,
@@ -543,6 +615,11 @@ func (cc *clientProtocol) WriteVersion(ctx context.Context) error {
 	}
 
 	err = sendEncryptedMessage(ctx, cc.rc, jsonOut, cc.sharedKey, cc.sideID, phase)
+	if !rendezvous.NotSent(err) {
+		// It went out, even if we were cancelled before the server
+		// confirmed it.
+		cc.versionSent = true
+	}
 	return err
 }
 
@@ -556,21 +633,42 @@ func (cc *clientProtocol) ReadVersion() (*appVersionsMsg, error) {
 }
 
 func (cc *clientProtocol) WriteAppData(ctx context.Context, v *genericMessage) error {
-	nextPhase := cc.phaseCounter
-	cc.phaseCounter++
-
 	jsonOut, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
 
-	phase := strconv.Itoa(nextPhase)
+	phase := strconv.Itoa(cc.phaseCounter)
+	cc.phaseCounter++
 
-	return sendEncryptedMessage(ctx, cc.rc, jsonOut, cc.sharedKey, cc.sideID, phase)
+	err = sendEncryptedMessage(ctx, cc.rc, jsonOut, cc.sharedKey, cc.sideID, phase)
+	if rendezvous.NotSent(err) {
+		// A message that was never sent must not use up a phase: the
+		// other side takes messages in order, and would wait for the
+		// missing one before looking at a later one, such as our
+		// goodbye.
+		cc.phaseCounter--
+	}
+	if err == nil && v.Error != nil {
+		cc.errorSent = true
+	}
+	return err
+}
+
+// noMoreMessages is the error for a mailbox channel that was closed without
+// an error event: the context's error if it is done, since that is then why.
+func (cc *clientProtocol) noMoreMessages() error {
+	if err := cc.ctx.Err(); err != nil {
+		return err
+	}
+	return errors.New("rendezvous connection closed")
 }
 
 func (cc *clientProtocol) openAndUnmarshal(phase string, v interface{}) error {
-	gotMsg := <-cc.ch
+	gotMsg, ok := <-cc.ch
+	if !ok {
+		return cc.noMoreMessages()
+	}
 	if gotMsg.Error != nil {
 		return gotMsg.Error
 	}
@@ -584,10 +682,14 @@ func (cc *clientProtocol) openAndUnmarshal(phase string, v interface{}) error {
 
 func (cc *clientProtocol) readPlaintext(ctx context.Context, phase string, v interface{}) error {
 	var gotMsg rendezvous.MailboxEvent
+	var ok bool
 	select {
-	case gotMsg = <-cc.ch:
+	case gotMsg, ok = <-cc.ch:
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+	if !ok {
+		return cc.noMoreMessages()
 	}
 	if gotMsg.Error != nil {
 		return gotMsg.Error
@@ -642,7 +744,7 @@ func (cc *clientProtocol) Collect(msgTypes ...collectType) (*msgCollector, error
 		}
 	}
 
-	go collector.collect(cc.ch)
+	go collector.collect(cc.ctx, cc.ch)
 	return collector, nil
 }
 
@@ -655,4 +757,64 @@ func nameplateFromCode(code string) (string, error) {
 	}
 
 	return nameplate, nil
+}
+
+// goodbyeTimeout limits the last messages to the rendezvous server when a
+// transfer ends, so that a server which has stopped answering cannot hold up
+// the caller.
+var goodbyeTimeout = 10 * time.Second
+
+// closeRendezvous ends the rendezvous connection, reporting mood to the
+// server. Before that it calls tell, if given, which is for a last message
+// to the other side.
+//
+// The goodbye does not run under ctx: a cancelled context is no use for
+// it, and cancellation is when the other side most needs to hear from us.
+// The rendezvous client keeps the connection for a short while after its
+// context is cancelled. The caller is kept until the goodbye has been said
+// or ctx is done, whichever comes first: one who asked for everything to
+// stop is not kept waiting for the server, and a cancel that comes part-way
+// through, from a caller who cancels as soon as it has its result, does
+// not cut the goodbye short.
+func closeRendezvous(ctx context.Context, rc *rendezvous.Client, mood rendezvous.Mood, tell func(context.Context)) {
+	byeCtx, cancel := context.WithTimeout(context.Background(), goodbyeTimeout)
+	said := make(chan struct{})
+	go func() {
+		defer close(said)
+		defer cancel()
+		if tell != nil {
+			tell(byeCtx)
+		}
+		rc.Close(byeCtx, mood)
+	}()
+
+	select {
+	case <-said:
+	case <-ctx.Done():
+	}
+}
+
+// tellPeerOfFailure returns the last message for closeRendezvous to send
+// when a transfer ends with err: an error for the other side, which may be
+// waiting for something that will now not come. It returns nil when there
+// is nothing to say, or no way to say it.
+func tellPeerOfFailure(cp *clientProtocol, err error, who string) func(context.Context) {
+	var fromPeer *peerError
+	if cp == nil || err == nil || errors.As(err, &fromPeer) || !cp.versionSent || err == errDecryptFailed || cp.errorSent {
+		// no failure, or the other side's own, or it cannot be said yet
+		// (no key, or the version message that has to come first has
+		// not gone out), or the other side has a different key, or it
+		// has been said
+		return nil
+	}
+
+	errStr := who + " could not complete the transfer"
+	// Only a cancel: a time limit that ran out, on the way to a relay for
+	// one, is not the user's doing.
+	if errors.Is(err, context.Canceled) {
+		errStr = who + " cancelled the transfer"
+	}
+	return func(byeCtx context.Context) {
+		cp.WriteAppData(byeCtx, &genericMessage{Error: &errStr})
+	}
 }
