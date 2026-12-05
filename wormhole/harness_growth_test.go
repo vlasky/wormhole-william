@@ -225,6 +225,11 @@ func TestHarnessServerFlood(t *testing.T) {
 func TestHarnessPeerFlood(t *testing.T) {
 	hSetup(t, "relay")
 	count := hFloodCount(2000)
+	if count > 20000 {
+		// each is a round trip to the server for the sender, a third of
+		// a millisecond, and three times that under the race detector
+		count = 20000
+	}
 	if finding := hKnownFloods["peer"]; finding != "" && os.Getenv("WORMHOLE_HARNESS_KNOWN") == "" {
 		t.Skipf("known failure: %s", finding)
 	}
