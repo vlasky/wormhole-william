@@ -336,8 +336,14 @@ func generateKey(side userSide, password Password, idA IdentityA, idB IdentityB,
 // m2) else (m2, m1)
 // Final key is the SHA256 of the above transcript.
 //
-// TODO Corrupt exchange message needs to be handled
+// The message comes from the other side and is not trusted: one that is not
+// exactly one side byte followed by one group element, or whose element does
+// not decode to a valid group element, is rejected with an error.
 func (s *SPAKE2) Finish(msg []byte) ([]byte, error) {
+	if len(msg) != s.group.ElementSize()+1 {
+		err := NewError(WrongLength, fmt.Sprintf("pake message is %d bytes, expected %d", len(msg), s.group.ElementSize()+1))
+		return nil, &err
+	}
 	otherSide := msg[0]
 	inbound := msg[1:]
 	// This is X/Y or S (not ConstS)

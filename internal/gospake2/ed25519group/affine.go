@@ -123,7 +123,10 @@ func (a *AffinePoint) Decompress(s []byte) error {
 	oneShift.Lsh(big.NewInt(1), 255)
 	clamp.Sub(&oneShift, big.NewInt(1))
 
-	// TODO check if bytes is more than 32 then we should throw error
+	if len(s) != 32 {
+		return fmt.Errorf("compressed point is %d bytes, expected 32", len(s))
+	}
+
 	b := make([]byte, len(s))
 	copy(b, s)
 
