@@ -6,8 +6,7 @@ package wormhole
 // The first test builds an IncomingMessage on a connection of its own, so
 // it depends on unexported names: the fields of IncomingMessage,
 // newTransportCryptor, writeRecord. The third plays a sender by hand with
-// newClientProtocol, WritePake, ReadPake, WriteVersion, ReadVersion and
-// sendEncryptedMessage.
+// newClientProtocol, WritePake, ReadPake, WriteVersion and ReadVersion.
 
 import (
 	"context"
@@ -267,10 +266,10 @@ func TestHarnessPeerFlood(t *testing.T) {
 			_, err = cp.ReadVersion()
 		}
 		for i := 0; i < count && err == nil; i++ {
-			err = sendEncryptedMessage(ctx, rc, []byte(`{}`), cp.sharedKey, side, strconv.Itoa(i))
+			err = rc.AddMessage(ctx, strconv.Itoa(i), hSealWith(cp.sharedKey, []byte(`{}`), side, strconv.Itoa(i)))
 		}
 		if err == nil {
-			err = sendEncryptedMessage(ctx, rc, []byte(`{"offer":{"message":"after the flood"}}`), cp.sharedKey, side, strconv.Itoa(count))
+			err = rc.AddMessage(ctx, strconv.Itoa(count), hSealWith(cp.sharedKey, []byte(`{"offer":{"message":"after the flood"}}`), side, strconv.Itoa(count)))
 		}
 		sent <- err
 	}()

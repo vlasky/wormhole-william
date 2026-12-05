@@ -7,7 +7,7 @@ package wormhole
 //
 // These call the parsers directly, so they depend on unexported names:
 // transportCryptor, newTransportCryptor, readRecord, writeRecord,
-// openAndUnmarshal, derivePhaseKey, genericMessage, transitMsg,
+// openAndUnmarshal, derivePhaseKey, genericMessage, transitMsg, pakeMsg,
 // msgCollector, newMsgCollector, clientProtocol, directAddrs, relayAddrs,
 // nameplateFromCode, validateCode, fileTransport, newFileTransport.
 
@@ -163,8 +163,13 @@ func FuzzRecordRoundTrip(f *testing.F) {
 // hSeal returns the body of a mailbox message with the given content, as
 // side sends it in phase under hFuzzKey.
 func hSeal(plain []byte, side, phase string) string {
+	return hSealWith(hFuzzKey, plain, side, phase)
+}
+
+// hSealWith is hSeal under another key.
+func hSealWith(sharedKey, plain []byte, side, phase string) string {
 	var key [32]byte
-	copy(key[:], derivePhaseKey(string(hFuzzKey), side, phase))
+	copy(key[:], derivePhaseKey(string(sharedKey), side, phase))
 	// the same every time: the fuzzer runs this in several processes, and
 	// a seed has to mean the same in each
 	var nonce [crypto.NonceSize]byte
@@ -446,7 +451,7 @@ func FuzzReceiveOffer(f *testing.F) {
 			}
 			for i, msg := range [][]byte{first, second} {
 				if err == nil {
-					err = sendEncryptedMessage(ctx, rc, msg, cp.sharedKey, side, strconv.Itoa(i))
+					err = rc.AddMessage(ctx, strconv.Itoa(i), hSealWith(cp.sharedKey, msg, side, strconv.Itoa(i)))
 				}
 			}
 			sent <- err

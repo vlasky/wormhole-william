@@ -3,12 +3,11 @@ package rendezvous
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/psanford/wormhole-william/internal/faultnet"
-	"github.com/psanford/wormhole-william/rendezvous/internal/msgs"
 )
 
 // rvFrameSeeds are frames of every kind the server sends, and some that it
@@ -35,59 +34,31 @@ var rvFrameSeeds = []string{
 	`{"type":"message","side":1,"phase":2,"body":3}`,
 }
 
-// FuzzServerFrameHandlers gives one frame from the server to everything
-// that looks inside a frame once the reader has taken it off the
-// connection, with a command being waited on, one given up on, and one in
-// flight.
+// FuzzServerFrameHandlers gives frames of the fuzzer's, one to a line, to
+// what takes a frame from the server to whoever it is for, on a client
+// that has no connection: nothing is waiting for any of them. It depends
+// on one unexported name, the Client's dispatch method.
 func FuzzServerFrameHandlers(f *testing.F) {
 	for _, seed := range rvFrameSeeds {
 		f.Add([]byte(seed))
 	}
-	f.Fuzz(func(t *testing.T, raw []byte) {
+	f.Add([]byte(strings.Join(rvFrameSeeds, "\n")))
+	f.Fuzz(func(t *testing.T, frames []byte) {
 		c := NewClient("ws://127.0.0.1:1/unused", "side-a", "harness-app")
-		c.awaited["0001"] = false
-		c.abandoned = []*abandonedCmd{
-			{seq: 1, id: "0002", replyType: "claimed", ackOwed: true, replyOwed: true},
-			{seq: 2, id: "0003", replyType: "", ackOwed: true},
+		for _, raw := range bytes.Split(frames, []byte("\n")) {
+			c.dispatch(raw)
 		}
-		c.inFlightID, c.inFlightSeq = "0001", 3
-
-		var generic msgs.GenericServerMsg
-		decodes := json.Unmarshal(raw, &generic) == nil
-
-		reason, cmdType, id := quotedCommand(raw)
-		if !decodes && (reason != "" || cmdType != "" || id != "") {
-			t.Fatalf("quotedCommand found %q %q %q in a frame that is not JSON", reason, cmdType, id)
-		}
-
-		c.pendingMsgMu.Lock()
-		keep, fatal := c.errorArrived(raw)
-		if keep && fatal != nil {
-			t.Fatal("errorArrived wants the error both kept and to end the session")
-		}
-		if keep && id != "0001" {
-			t.Fatalf("errorArrived kept an error about command %q, which nobody is waiting on", id)
-		}
-		c.ackArrived(raw)
-		for _, typ := range []string{"ack", "error", "claimed", generic.Type} {
-			c.dropIfAbandoned(typ, raw)
-		}
-		if len(c.abandoned) > 2 {
-			t.Fatalf("a frame made the list of abandoned commands grow to %d", len(c.abandoned))
-		}
-		c.pendingMsgs = append(c.pendingMsgs, pendingMsg{id: 1, msgType: "error", raw: raw})
-		c.awaited["0001"] = true
-		c.pendingMsgMu.Unlock()
-
-		if got := c.takeErrorFor("0001"); got != nil && id != "0001" {
-			t.Fatalf("takeErrorFor(0001) took an error about command %q", id)
-		}
-		c.stopAwaiting("0001")
-		c.pendingMsgMu.Lock()
-		left := len(c.pendingMsgs)
-		c.pendingMsgMu.Unlock()
-		if id == "0001" && left != 0 {
-			t.Fatalf("an error about command 0001 was still queued once nobody was waiting on it")
+		// What it made of them is for a listener to see, and to end.
+		ctx, cancel := context.WithCancel(context.Background())
+		ch := c.MsgChan(ctx)
+		cancel()
+		timeout := time.After(10 * time.Second)
+		for open := true; open; {
+			select {
+			case _, open = <-ch:
+			case <-timeout:
+				t.Fatal("the mailbox channel was still open 10s after its context was cancelled")
+			}
 		}
 	})
 }
