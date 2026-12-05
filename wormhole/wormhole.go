@@ -662,7 +662,9 @@ func (cc *clientProtocol) WriteAppData(ctx context.Context, v *genericMessage) e
 		// goodbye.
 		cc.phaseCounter--
 	}
-	if err == nil && v.Error != nil {
+	if !rendezvous.NotSent(err) && v.Error != nil {
+		// It went out, even if the session has failed and that is
+		// what was returned: the other side is not told a second time.
 		cc.errorSent = true
 	}
 	return err

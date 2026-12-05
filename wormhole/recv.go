@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +17,10 @@ import (
 	"github.com/psanford/wormhole-william/internal/crypto"
 	"github.com/psanford/wormhole-william/rendezvous"
 )
+
+// testHookReceiveRendezvous, if set, is given the rendezvous client of each
+// Receive. Only tests set it.
+var testHookReceiveRendezvous func(*rendezvous.Client)
 
 // Receive receives a message sent by a wormhole client.
 //
@@ -25,6 +30,9 @@ func (c *Client) Receive(ctx context.Context, code string) (fr *IncomingMessage,
 	sideID := crypto.RandSideID()
 	appID := c.appID()
 	rc := rendezvous.NewClient(c.url(), sideID, appID)
+	if testHookReceiveRendezvous != nil {
+		testHookReceiveRendezvous(rc)
+	}
 
 	var clientProto *clientProtocol
 
@@ -248,6 +256,7 @@ func (c *Client) Receive(ctx context.Context, code string) (fr *IncomingMessage,
 		// server did not confirm it.
 		connectCtx := ctx
 
+		answerPhase := strconv.Itoa(clientProto.phaseCounter)
 		err = clientProto.WriteAppData(connectCtx, answer)
 		if err != nil {
 			return err
@@ -255,18 +264,25 @@ func (c *Client) Receive(ctx context.Context, code string) (fr *IncomingMessage,
 
 		// While we try to connect, the sender may give up, and say so
 		// over the mailbox. Without this we kept trying a sender that
-		// had gone until the attempts timed out. The same goes for the
-		// rendezvous session failing or being lost: the server may have
-		// refused the answer we just sent, so that the sender never
-		// had it and is not coming, and the sender's own failure could
-		// no longer be heard. Whatever ends the collector ends the
-		// attempts, except our own closing of it when this returns.
+		// had gone until the attempts timed out. The same goes when the
+		// server refuses the answer we just sent, which it does after
+		// confirming it: the sender never had it and is not coming.
+		//
+		// Nothing else that happens to the rendezvous session stops the
+		// attempts. The sender has our answer, and from here on the two
+		// sides need only each other: the connection to the server may
+		// be lost, the server may report some other error, or a message
+		// that makes no sense may come over the mailbox, and the
+		// transfer can still be made.
 		tryCtx, stopTrying := context.WithCancelCause(connectCtx)
 		defer stopTrying(nil)
 		go func() {
 			var never answerMsg
 			err := collector.waitFor(&never)
-			if err != nil && err != errCollectorClosed {
+			var fromPeer *peerError
+			if errors.As(err, &fromPeer) {
+				stopTrying(err)
+			} else if phase, refused := rendezvous.RefusedMessage(err); refused && phase == answerPhase {
 				stopTrying(err)
 			}
 		}()
@@ -670,19 +686,23 @@ func (f *IncomingMessage) readCrypt(p []byte) (int, error) {
 
 		// If the transfer was ended meanwhile, by a Read that found the
 		// context cancelled, that stands, and is what later Reads go
-		// on returning.
+		// on returning. The sender is then not told that all is well:
+		// it must not hear "ok" for a transfer that this side reports
+		// as cancelled.
 		ended := f.setReadErr(io.EOF)
+		if ended == io.EOF {
+			sum := f.sha256.Sum(nil)
+			ack := fileTransportAck{
+				Ack:    "ok",
+				SHA256: hex.EncodeToString(sum),
+			}
 
-		sum := f.sha256.Sum(nil)
-		ack := fileTransportAck{
-			Ack:    "ok",
-			SHA256: hex.EncodeToString(sum),
+			// If this cannot be sent the sender reports a failure, but
+			// the data is all here, and the caller gets a clean end all
+			// the same.
+			msg, _ := json.Marshal(ack)
+			f.cryptor.writeRecord(msg)
 		}
-
-		// If this cannot be sent the sender reports a failure, but the
-		// data is all here, and the caller gets a clean end all the same.
-		msg, _ := json.Marshal(ack)
-		f.cryptor.writeRecord(msg)
 		f.endTransit()
 
 		if n == 0 && len(p) > 0 {

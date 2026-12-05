@@ -377,19 +377,23 @@ func (c *Client) sendFileDirectory(ctx context.Context, offer *offerMsg, r io.Re
 
 		// While we wait for the receiver to connect, it may find that it
 		// cannot, or be cancelled, and say so over the mailbox. Nothing
-		// was listening for that, and the sender waited for ever. The
-		// same goes for the rendezvous session failing or being lost:
-		// the receiver's failure could then no longer be heard.
-		// Whatever ends the collector ends the wait, except our own
-		// closing of it when this returns. Once a connection has been
-		// accepted this has no effect: the transfer does not need the
-		// rendezvous server, and its result is the transit's.
+		// was listening for that, and the sender waited for ever.
+		//
+		// Nothing else that happens to the rendezvous session stops the
+		// wait. The receiver has said "ok", and from here on the two
+		// sides need only each other: the connection to the server may
+		// be lost, the server may report an error, or a message that
+		// makes no sense may come over the mailbox, and the transfer
+		// can still be made. The price is that a receiver which gives
+		// up after the session is lost cannot be heard, and the wait
+		// then lasts until the caller ends it.
 		acceptCtx, stopAccepting := context.WithCancelCause(ctx)
 		defer stopAccepting(nil)
 		go func() {
 			var late answerMsg
 			err := collector.waitFor(&late)
-			if err != nil && err != errCollectorClosed {
+			var fromPeer *peerError
+			if errors.As(err, &fromPeer) {
 				stopAccepting(err)
 			}
 		}()

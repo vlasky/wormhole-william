@@ -13,23 +13,50 @@ import (
 	"testing"
 	"time"
 
+	"github.com/psanford/wormhole-william/rendezvous"
 	"github.com/psanford/wormhole-william/rendezvous/rendezvousservertest"
 	"nhooyr.io/websocket"
 )
 
-// sessionFault says where the rendezvous session of one side of a transfer
-// is made to fail: refuse is set, or one or both of failAfterOwn and
-// failAfterPeer. With both, the session fails once both have happened.
+// lessUnderRace returns n, or with the race detector, under which everything
+// here takes several times as long, the smaller number less. It is for
+// tests that repeat the same thing: the repeats lose nothing by being fewer
+// there, since the full number is run without the detector.
+func lessUnderRace(n, less int) int {
+	if raceEnabled {
+		return less
+	}
+	return n
+}
+
+// What a faultProxy does to its side when the time comes.
+const (
+	// the server reports an error that quotes no command
+	faultStrayError = "error"
+	// the connection to the server is lost
+	faultLost = "lost"
+	// a message that makes no sense comes over the mailbox
+	faultJunkMessage = "junk"
+)
+
+// sessionFault says what goes wrong with the rendezvous session of one side
+// of a transfer, and when.
+//
+// With refuse set, the server acks the command that refuse picks and then
+// refuses it. Otherwise how says what happens, and failAfterOwn and
+// failAfterPeer say when: once everything that they name has happened. With
+// neither set it happens when the test calls failNow.
 type sessionFault struct {
 	// refuse picks the command that the server acks and then refuses, as
 	// it does a command it will not carry out. The command is not passed
 	// on.
 	refuse func(cmd map[string]interface{}) bool
-	// failAfterOwn picks the command after whose ack the server reports
-	// an error that quotes no command.
+	// how is one of the fault constants; empty means faultStrayError.
+	how string
+	// failAfterOwn picks the command of this side whose ack is waited for.
 	failAfterOwn func(cmd map[string]interface{}) bool
-	// failAfterPeer is the phase of the message from the other side after
-	// which the server reports such an error.
+	// failAfterPeer is the phase of the message from the other side whose
+	// delivery is waited for.
 	failAfterPeer string
 	// hold picks the messages from the other side that are kept from this
 	// side, so that it is still waiting for them when the session fails.
@@ -42,8 +69,14 @@ type faultProxy struct {
 	url string
 	// fired is closed when the session has been made to fail.
 	fired chan struct{}
-	// after receives the commands the side sends from then on.
+	// after receives the adds and the close that the side sends from then
+	// on.
 	after chan map[string]interface{}
+
+	mu sync.Mutex
+	// failNow makes the fault happen now, if it has not happened. It is
+	// set once the side has connected.
+	failNowFunc func()
 }
 
 const faultReason = "not for you"
@@ -78,14 +111,41 @@ func newFaultProxy(t *testing.T, url string, fault sessionFault) *faultProxy {
 			// failAfterPeer name has happened.
 			ownAcked, peerSeen bool
 		)
-		// fire is called with mu held.
-		fire := func() {
-			if !didFire {
-				didFire = true
-				close(p.fired)
+		// fire is called with mu held, before the side is given the
+		// message that sets the fault off: what the side sends on seeing
+		// that message comes after the failure.
+		fire := func() bool {
+			if didFire {
+				return false
+			}
+			didFire = true
+			close(p.fired)
+			return true
+		}
+		// happen does to the side what the fault says.
+		happen := func() {
+			switch fault.how {
+			case faultLost:
+				client.CloseNow()
+				cancel()
+			case faultJunkMessage:
+				junk, _ := json.Marshal(map[string]interface{}{"type": "message", "side": "nobody", "phase": "junk", "body": "00"})
+				client.Write(ctx, websocket.MessageText, junk)
+			default:
+				stray, _ := json.Marshal(map[string]interface{}{"type": "error", "error": faultReason})
+				client.Write(ctx, websocket.MessageText, stray)
 			}
 		}
-		strayError, _ := json.Marshal(map[string]interface{}{"type": "error", "error": faultReason})
+		p.mu.Lock()
+		p.failNowFunc = func() {
+			mu.Lock()
+			fired := fire()
+			mu.Unlock()
+			if fired {
+				happen()
+			}
+		}
+		p.mu.Unlock()
 
 		go func() {
 			defer cancel()
@@ -106,14 +166,11 @@ func newFaultProxy(t *testing.T, url string, fault sessionFault) *faultProxy {
 				if fromPeer && phase == fault.failAfterPeer {
 					peerSeen = true
 				}
-				failNow := !didFire && fault.refuse == nil &&
+				failNow := fault.refuse == nil &&
+					(fault.failAfterOwn != nil || fault.failAfterPeer != "") &&
 					(ownAcked || fault.failAfterOwn == nil) &&
-					(peerSeen || fault.failAfterPeer == "")
-				if failNow {
-					// before the side is given this message: what it
-					// sends on seeing it comes after the failure
+					(peerSeen || fault.failAfterPeer == "") &&
 					fire()
-				}
 				mu.Unlock()
 
 				if fromPeer && fault.hold != nil && fault.hold(phase) {
@@ -123,9 +180,7 @@ func newFaultProxy(t *testing.T, url string, fault sessionFault) *faultProxy {
 					return
 				}
 				if failNow {
-					if client.Write(ctx, websocket.MessageText, strayError) != nil {
-						return
-					}
+					happen()
 				}
 			}
 		}()
@@ -144,9 +199,11 @@ func newFaultProxy(t *testing.T, url string, fault sessionFault) *faultProxy {
 			}
 			refuse := false
 			if didFire {
-				select {
-				case p.after <- m:
-				default:
+				if m["type"] == "add" || m["type"] == "close" {
+					select {
+					case p.after <- m:
+					default:
+					}
 				}
 			} else if fault.refuse != nil && fault.refuse(m) {
 				refuse = true
@@ -174,19 +231,28 @@ func newFaultProxy(t *testing.T, url string, fault sessionFault) *faultProxy {
 	return p
 }
 
-// goodbye waits for the side's close, and returns it and whether the side
-// sent a message for the other side between the failure and the close.
-func (p *faultProxy) goodbye(t *testing.T) (closeCmd map[string]interface{}, notice bool) {
+// failNow makes the fault happen now, if the side has connected and it has
+// not happened yet.
+func (p *faultProxy) failNow() {
+	p.mu.Lock()
+	f := p.failNowFunc
+	p.mu.Unlock()
+	if f != nil {
+		f()
+	}
+}
+
+// goodbye waits for the side's close, and returns it and how many messages
+// the side sent for the other side between the failure and the close.
+func (p *faultProxy) goodbye(t *testing.T) (closeCmd map[string]interface{}, notices int) {
 	t.Helper()
 	for {
 		select {
 		case m := <-p.after:
-			switch m["type"] {
-			case "add":
-				notice = true
-			case "close":
-				return m, notice
+			if m["type"] == "close" {
+				return m, notices
 			}
+			notices++
 		case <-time.After(5 * time.Second):
 			t.Fatal("the server was not told goodbye after the session failed")
 		}
@@ -211,35 +277,21 @@ func numbered(phase string) bool {
 }
 
 // startSend starts a transfer of the given kind: text, file or directory.
-func startSend(ctx context.Context, c *Client, kind string) (string, chan SendResult, error) {
+func startSend(ctx context.Context, c *Client, kind string, opts ...SendOption) (string, chan SendResult, error) {
 	content := []byte("some data")
 	switch kind {
 	case "text":
-		return c.SendText(ctx, "hello")
+		return c.SendText(ctx, "hello", opts...)
 	case "file":
-		return c.SendFile(ctx, "file.txt", bytes.NewReader(content))
+		return c.SendFile(ctx, "file.txt", bytes.NewReader(content), opts...)
 	default:
 		return c.SendDirectory(ctx, "dir", []DirectoryEntry{{
 			Path: "dir/file.txt",
 			Reader: func() (io.ReadCloser, error) {
 				return io.NopCloser(bytes.NewReader(content)), nil
 			},
-		}})
+		}}, opts...)
 	}
-}
-
-// receiveAll receives a transfer and reads it to the end, or, with reject,
-// rejects it if it is not a text message. It returns what it read.
-func receiveAll(ctx context.Context, c *Client, code string, reject bool) (string, error) {
-	msg, err := c.Receive(ctx, code)
-	if err != nil {
-		return "", err
-	}
-	if reject && msg.Type != TransferText {
-		return "", msg.Reject()
-	}
-	data, err := io.ReadAll(msg)
-	return string(data), err
 }
 
 type sessionOutcome struct {
@@ -254,26 +306,40 @@ const (
 	peerSucceeds = "ok"    // it has what it needed already
 )
 
+// What the receiver does with a file offer in a sessionFailureCase.
+const (
+	// It reads, or rejects, once its rendezvous client knows that the
+	// session has failed: it was still deciding when that happened. Until
+	// the client knows, a call on it can still succeed.
+	thenRead = iota
+	thenReject
+	// It reads, or rejects, at once: the session fails after that.
+	readFirst
+	rejectFirst
+)
+
 type sessionFailureCase struct {
 	name  string
 	kinds string
 	fault func(kind string) sessionFault
-	// reject has the receiver reject the offer where it would read it.
-	reject bool
+	// then is what the receiver does with a file offer.
+	then int
 	// notice is whether the failing side has a message for the other side
-	// to send before it closes.
+	// to send before it closes, if it still has a connection.
 	notice bool
-	// peer is how the other side fares: one of the constants above, or
-	// the error it reports.
+	// oneMore marks a case in which the failing side may have sent its
+	// next ordinary message before it learnt of the failure.
+	oneMore bool
+	// peer is how the other side fares when the failing side can still
+	// send: one of the constants above, or the error it reports.
 	peer func(kind string) string
-	// succeeds marks the case in which the failing side reports success.
+	// peerWhenLost is the same for a failing side that has lost its
+	// connection and can send nothing. The default is peerNotTold.
+	peerWhenLost func(kind string) string
+	// succeeds marks the cases in which the failing side reports success.
 	succeeds bool
-	// maySucceed marks the cases in which the failing side's last call
-	// is its message to the other side. If that message is delivered
-	// before the client has read the server's error, the call has done
-	// what it was for and reports success; otherwise it reports the
-	// server's reason. The other side is told either way.
-	maySucceed bool
+	// underRace marks the cases that are run with the race detector too.
+	underRace bool
 }
 
 func always(peer string) func(string) string {
@@ -290,12 +356,16 @@ func offerPhase(kind string) string {
 }
 
 // runSessionFailure runs one transfer in which the session of the sender or
-// of the receiver fails, and checks that the side reports the server's
-// reason promptly, that the server is told goodbye over the connection, and
+// of the receiver fails, and checks that the side reports why promptly, that
+// the server is told goodbye over the connection if there still is one, and
 // what becomes of the other side. Neither side can reach the other for the
 // data, so nothing here ends because a transfer got under way, and the
 // limits on connecting are far longer than the test.
-func runSessionFailure(t *testing.T, failing, kind string, tc sessionFailureCase) {
+//
+// how is faultStrayError for the fault as the case gives it, where the
+// server refuses something or reports an error, and faultLost for the same
+// case with the connection to the server lost at that point instead.
+func runSessionFailure(t *testing.T, failing, kind, how string, tc sessionFailureCase) {
 	testDisableLocalListener = true
 	defer func() { testDisableLocalListener = false }()
 	setTransitTimeouts(t, time.Minute, time.Minute)
@@ -305,7 +375,10 @@ func runSessionFailure(t *testing.T, failing, kind string, tc sessionFailureCase
 	silent := newSilentListener(t)
 	relayAddr := silent.l.Addr().String()
 
-	proxy := newFaultProxy(t, rs.WebSocketURL(), tc.fault(kind))
+	fault := tc.fault(kind)
+	fault.how = how
+	lost := how == faultLost
+	proxy := newFaultProxy(t, rs.WebSocketURL(), fault)
 	sender := Client{RendezvousURL: rs.WebSocketURL(), TransitRelayAddress: relayAddr}
 	receiver := Client{RendezvousURL: rs.WebSocketURL(), TransitRelayAddress: relayAddr}
 	if failing == "sender" {
@@ -313,6 +386,11 @@ func runSessionFailure(t *testing.T, failing, kind string, tc sessionFailureCase
 	} else {
 		receiver.RendezvousURL = proxy.url
 	}
+
+	// the receiver's rendezvous client, for a receiver that rejects
+	var rc *rendezvous.Client
+	testHookReceiveRendezvous = func(c *rendezvous.Client) { rc = c }
+	defer func() { testHookReceiveRendezvous = nil }()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -340,8 +418,25 @@ func runSessionFailure(t *testing.T, failing, kind string, tc sessionFailureCase
 			sent <- sessionOutcome{err: result.Error}
 		}()
 		go func() {
-			text, err := receiveAll(recvCtx, &receiver, code, tc.reject)
-			received <- sessionOutcome{text: text, err: err}
+			msg, err := receiver.Receive(recvCtx, code)
+			if err != nil {
+				received <- sessionOutcome{err: err}
+				return
+			}
+			if failing == "receiver" && msg.Type != TransferText && (tc.then == thenRead || tc.then == thenReject) {
+				<-proxy.fired
+				for {
+					if _, err := rc.ListNameplates(recvCtx); err != nil {
+						break
+					}
+				}
+			}
+			if msg.Type != TransferText && (tc.then == thenReject || tc.then == rejectFirst) {
+				received <- sessionOutcome{err: msg.Reject()}
+				return
+			}
+			data, err := io.ReadAll(msg)
+			received <- sessionOutcome{text: string(data), err: err}
 		}()
 	}
 
@@ -366,32 +461,54 @@ func runSessionFailure(t *testing.T, failing, kind string, tc sessionFailureCase
 	if took := time.Since(failedAt); took > 5*time.Second {
 		t.Errorf("the %s took %v to report that its session had failed", failing, took)
 	}
-	if tc.succeeds {
-		if outcome.err != nil || outcome.text != "hello" {
-			t.Fatalf("the %s reported %q, %v, want the text and no error", failing, outcome.text, outcome.err)
+	switch {
+	case tc.succeeds:
+		wantText := ""
+		if kind == "text" {
+			wantText = "hello"
 		}
-	} else if tc.maySucceed && outcome.err == nil {
-		// see maySucceed
-	} else if outcome.err == nil || outcome.err.Error() != faultError {
-		t.Fatalf("the %s reported %v, want %q", failing, outcome.err, faultError)
+		if outcome.err != nil || outcome.text != wantText {
+			t.Fatalf("the %s reported %q, %v, want success", failing, outcome.text, outcome.err)
+		}
+	case lost:
+		if outcome.err == nil || !strings.HasPrefix(outcome.err.Error(), "WS Read: ") {
+			t.Fatalf("the %s reported %v, want the loss of the connection", failing, outcome.err)
+		}
+	default:
+		if outcome.err == nil || outcome.err.Error() != faultError {
+			t.Fatalf("the %s reported %v, want %q", failing, outcome.err, faultError)
+		}
 	}
 
-	closeCmd, notice := proxy.goodbye(t)
-	wantMood := "errory"
-	if tc.succeeds || (tc.maySucceed && outcome.err == nil) {
-		wantMood = "happy"
-	}
-	if closeCmd["mood"] != wantMood {
-		t.Errorf("the %s closed with the mood %v, want %s", failing, closeCmd["mood"], wantMood)
-	}
-	if notice != tc.notice {
-		t.Errorf("a message for the other side after the failure: %v, want %v", notice, tc.notice)
+	peer := tc.peer(kind)
+	if lost {
+		// Nothing can be said over a connection that is gone.
+		peer = peerNotTold
+		if tc.peerWhenLost != nil {
+			peer = tc.peerWhenLost(kind)
+		}
+	} else {
+		closeCmd, notices := proxy.goodbye(t)
+		wantMood := "errory"
+		if tc.succeeds {
+			wantMood = "happy"
+		}
+		if closeCmd["mood"] != wantMood {
+			t.Errorf("the %s closed with the mood %v, want %s", failing, closeCmd["mood"], wantMood)
+		}
+		wantNotices := 0
+		if tc.notice {
+			wantNotices = 1
+		}
+		if notices != wantNotices && !(tc.oneMore && notices == wantNotices+1) {
+			t.Errorf("the %s sent %d messages for the other side after the failure, want %d", failing, notices, wantNotices)
+		}
 	}
 
 	if err != nil {
 		return
 	}
-	switch peer := tc.peer(kind); peer {
+	switch peer {
 	case peerNotTold:
 		select {
 		case got := <-theirs:
@@ -424,22 +541,58 @@ func runSessionFailure(t *testing.T, failing, kind string, tc sessionFailureCase
 	}
 }
 
-func kindsOf(tc sessionFailureCase) []string {
-	if tc.kinds == "" {
-		return []string{"text", "file", "directory"}
+// runSessionFailures runs each case for each kind of transfer it applies to:
+// as it is given and, where the case is the session failing at some point
+// and not the server refusing something, also with the connection to the
+// server lost at that point.
+func runSessionFailures(t *testing.T, failing string, cases []sessionFailureCase) {
+	for _, tc := range cases {
+		kinds := []string{"text", "file", "directory"}
+		if tc.kinds != "" {
+			kinds = strings.Fields(tc.kinds)
+		}
+		hows := []string{faultStrayError}
+		if tc.fault("file").refuse == nil {
+			hows = append(hows, faultLost)
+		}
+		if raceEnabled {
+			// With the race detector, which makes each transfer
+			// several times as slow, only the cases marked for it,
+			// which between them go every way through the code that
+			// the others go, and those for a file alone. Everything
+			// is run without it.
+			if !tc.underRace {
+				continue
+			}
+			kinds = []string{"file"}
+		}
+		for _, kind := range kinds {
+			for _, how := range hows {
+				name := tc.name + "/" + kind
+				if how == faultLost {
+					name = "connection lost: " + name
+				}
+				t.Run(name, func(t *testing.T) {
+					runSessionFailure(t, failing, kind, how, tc)
+				})
+			}
+		}
 	}
-	return strings.Fields(tc.kinds)
 }
 
-// A sender whose rendezvous session fails reports the server's reason, at
-// whatever point of the transfer that happens: when the server refuses one
-// of its commands, which it acks first, and when the session fails while the
-// sender waits for the receiver. If it has got far enough to be able to, it
-// tells the receiver, and it closes the mailbox, over the connection that
-// is still up.
+// A sender whose rendezvous session fails before the receiver has accepted
+// reports why, at whatever point that happens: when the server refuses one
+// of its commands, which it acks first; when the server reports an error
+// while the sender waits for the receiver; and when the connection to the
+// server is lost while it waits. If it has got far enough to be able to,
+// and still has a connection, it tells the receiver, once, and closes the
+// mailbox.
+//
+// Once the receiver has accepted, the session no longer matters to the
+// transfer: see TestTransferSurvivesTheRendezvousServer.
 func TestSenderReportsASessionFailureInEveryPhase(t *testing.T) {
 	const senderGone = "TransferError: sender could not complete the transfer"
-	for _, tc := range []sessionFailureCase{
+	runSessionFailures(t, "sender", []sessionFailureCase{
 		{
 			name:  "bind refused",
 			fault: func(string) sessionFault { return sessionFault{refuse: command("bind")} },
@@ -463,9 +616,13 @@ func TestSenderReportsASessionFailureInEveryPhase(t *testing.T) {
 			peer: always(peerNotTold),
 		},
 		{
-			name:   "version refused",
-			fault:  func(string) sessionFault { return sessionFault{refuse: addOf("version")} },
-			notice: true,
+			// A text sender's offer follows its version at once, and
+			// may be on its way before the refusal is read.
+			name:      "version refused",
+			fault:     func(string) sessionFault { return sessionFault{refuse: addOf("version")} },
+			notice:    true,
+			oneMore:   true,
+			underRace: true,
 			// It is sent our error where it expects our version.
 			peer: always(peerFails),
 		},
@@ -478,11 +635,14 @@ func TestSenderReportsASessionFailureInEveryPhase(t *testing.T) {
 			peer:   always(senderGone),
 		},
 		{
-			name:   "transit message refused",
-			kinds:  "file directory",
-			fault:  func(string) sessionFault { return sessionFault{refuse: addOf("0")} },
-			notice: true,
-			peer:   always(senderGone),
+			// The offer follows the transit message at once, and may
+			// be on its way before the refusal is read.
+			name:    "transit message refused",
+			kinds:   "file directory",
+			fault:   func(string) sessionFault { return sessionFault{refuse: addOf("0")} },
+			notice:  true,
+			oneMore: true,
+			peer:    always(senderGone),
 		},
 		{
 			name:   "offer refused",
@@ -495,7 +655,8 @@ func TestSenderReportsASessionFailureInEveryPhase(t *testing.T) {
 			fault: func(kind string) sessionFault {
 				return sessionFault{failAfterOwn: addOf(offerPhase(kind)), hold: numbered}
 			},
-			notice: true,
+			underRace: true,
+			notice:    true,
 			peer: func(kind string) string {
 				if kind == "text" {
 					// The offer is the text, and it was delivered.
@@ -503,31 +664,33 @@ func TestSenderReportsASessionFailureInEveryPhase(t *testing.T) {
 				}
 				return senderGone
 			},
+			peerWhenLost: func(kind string) string {
+				if kind == "text" {
+					return peerSucceeds
+				}
+				// It has accepted, and waits for a sender that has
+				// no way left to say that it gave up.
+				return peerNotTold
+			},
 		},
-		{
-			// The receiver's answer is its second numbered message.
-			name:   "fails while waiting for the receiver to connect",
-			kinds:  "file directory",
-			fault:  func(string) sessionFault { return sessionFault{failAfterPeer: "1"} },
-			notice: true,
-			peer:   always(senderGone),
-		},
-	} {
-		for _, kind := range kindsOf(tc) {
-			t.Run(tc.name+"/"+kind, func(t *testing.T) {
-				runSessionFailure(t, "sender", kind, tc)
-			})
-		}
-	}
+	})
 }
 
-// The same for a receiver, up to and including the time it spends deciding
-// on an offer and the time between its answer and the transit connection.
-// One case is different: a receiver of a text message whose answer the
-// server refuses has the text, and reports success; the sender then waits.
+// The same for a receiver, up to its answer: while it waits for the sender,
+// while it decides on an offer, however long that takes, and when the
+// server refuses the answer itself, which it acks first, so that the sender
+// never has it. Once the answer is with the sender the session no longer
+// matters to the transfer: see TestTransferSurvivesTheRendezvousServer.
+//
+// Two cases end in success, and are guards that pass on the code before the
+// session could fail. A receiver of a text message whose answer the server
+// refuses has the text; the sender then waits. And a receiver whose
+// rejection of an offer was delivered has done what Reject is for, whatever
+// the server says next.
 func TestReceiverReportsASessionFailureInEveryPhase(t *testing.T) {
 	const receiverGone = "TransferError: receiver could not complete the transfer"
-	for _, tc := range []sessionFailureCase{
+	const rejected = "TransferError: transfer rejected"
+	runSessionFailures(t, "receiver", []sessionFailureCase{
 		{
 			name:  "bind refused",
 			fault: func(string) sessionFault { return sessionFault{refuse: command("bind")} },
@@ -569,8 +732,9 @@ func TestReceiverReportsASessionFailureInEveryPhase(t *testing.T) {
 			fault: func(string) sessionFault {
 				return sessionFault{failAfterOwn: addOf("version"), failAfterPeer: "version", hold: numbered}
 			},
-			notice: true,
-			peer:   always(receiverGone),
+			underRace: true,
+			notice:    true,
+			peer:      always(receiverGone),
 		},
 		{
 			name:     "answer to a text message refused",
@@ -580,8 +744,6 @@ func TestReceiverReportsASessionFailureInEveryPhase(t *testing.T) {
 			peer:     always(peerNotTold),
 		},
 		{
-			// Receive has returned the offer by then, or is about to:
-			// the next call is the Read.
 			name:   "transit message refused, then Read",
 			kinds:  "file directory",
 			fault:  func(string) sessionFault { return sessionFault{refuse: addOf("0")} },
@@ -589,114 +751,211 @@ func TestReceiverReportsASessionFailureInEveryPhase(t *testing.T) {
 			peer:   always(receiverGone),
 		},
 		{
-			name:   "transit message refused, then Reject",
-			kinds:  "file directory",
-			fault:  func(string) sessionFault { return sessionFault{refuse: addOf("0")} },
-			reject: true,
-			// Reject may be under way before the refusal is read.
-			maySucceed: true,
-			notice:     true,
-			peer:       always("TransferError: transfer rejected"),
+			name:      "transit message refused, then Reject",
+			kinds:     "file directory",
+			fault:     func(string) sessionFault { return sessionFault{refuse: addOf("0")} },
+			then:      thenReject,
+			underRace: true,
+			notice:    true,
+			peer:      always(rejected),
 		},
 		{
-			name:   "fails while deciding, then Read",
+			name:      "fails while deciding, then Read",
+			kinds:     "file directory",
+			fault:     func(string) sessionFault { return sessionFault{failAfterOwn: addOf("0")} },
+			underRace: true,
+			notice:    true,
+			peer:      always(receiverGone),
+		},
+		{
+			name:   "fails while deciding, then Reject",
 			kinds:  "file directory",
 			fault:  func(string) sessionFault { return sessionFault{failAfterOwn: addOf("0")} },
+			then:   thenReject,
 			notice: true,
-			peer:   always(receiverGone),
+			peer:   always(rejected),
 		},
 		{
-			name:       "fails while deciding, then Reject",
-			kinds:      "file directory",
-			fault:      func(string) sessionFault { return sessionFault{failAfterOwn: addOf("0")} },
-			reject:     true,
-			maySucceed: true,
-			notice:     true,
-			peer:       always("TransferError: transfer rejected"),
+			// The rejection is the receiver's second numbered message,
+			// and the session fails once the server has confirmed it.
+			name:         "fails once the rejection is delivered",
+			kinds:        "file directory",
+			fault:        func(string) sessionFault { return sessionFault{failAfterOwn: addOf("1")} },
+			then:         rejectFirst,
+			underRace:    true,
+			succeeds:     true,
+			peer:         always(rejected),
+			peerWhenLost: always(rejected),
 		},
 		{
-			name:   "answer refused",
-			kinds:  "file directory",
-			fault:  func(string) sessionFault { return sessionFault{refuse: addOf("1")} },
-			notice: true,
-			peer:   always(receiverGone),
+			name:      "answer refused",
+			kinds:     "file directory",
+			fault:     func(string) sessionFault { return sessionFault{refuse: addOf("1")} },
+			then:      readFirst,
+			underRace: true,
+			notice:    true,
+			peer:      always(receiverGone),
 		},
-		{
-			name:   "fails while connecting to the sender",
-			kinds:  "file directory",
-			fault:  func(string) sessionFault { return sessionFault{failAfterOwn: addOf("1")} },
-			notice: true,
-			peer:   always(receiverGone),
-		},
-	} {
-		for _, kind := range kindsOf(tc) {
-			t.Run(tc.name+"/"+kind, func(t *testing.T) {
-				runSessionFailure(t, "receiver", kind, tc)
-			})
+	})
+}
+
+// wsServer runs handle for each websocket connection made to it.
+func wsServer(t *testing.T, handle func(ctx context.Context, ws *websocket.Conn)) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
 		}
+		defer ws.CloseNow()
+		handle(r.Context(), ws)
+	}))
+	t.Cleanup(srv.Close)
+	return "ws" + strings.TrimPrefix(srv.URL, "http")
+}
+
+// An error is told to the other side once, also when the rendezvous session
+// has failed by then. The message is sent all the same in that case, but the
+// call that sends it returns the failure, which used to be taken for the
+// message not having gone out: a second one followed.
+func TestOtherSideIsToldOfAnErrorOnce(t *testing.T) {
+	adds := make(chan map[string]interface{}, 8)
+	url := wsServer(t, func(ctx context.Context, ws *websocket.Conn) {
+		send := func(v map[string]interface{}) {
+			data, _ := json.Marshal(v)
+			ws.Write(ctx, websocket.MessageText, data)
+		}
+		send(map[string]interface{}{"type": "welcome", "welcome": map[string]string{}})
+		for {
+			_, data, err := ws.Read(ctx)
+			if err != nil {
+				return
+			}
+			var m map[string]interface{}
+			json.Unmarshal(data, &m)
+			send(map[string]interface{}{"type": "ack", "id": m["id"]})
+			switch m["type"] {
+			case "claim":
+				send(map[string]interface{}{"type": "claimed", "mailbox": "mbox"})
+			case "open":
+				send(map[string]interface{}{"type": "error", "error": faultReason})
+			case "add":
+				adds <- m
+			case "close":
+				send(map[string]interface{}{"type": "closed"})
+			}
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	rc := rendezvous.NewClient(url, "side-a", "app")
+	if _, err := rc.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := rc.AttachMailbox(ctx, "4"); err != nil {
+		t.Fatal(err)
+	}
+	// a protocol that has exchanged keys and versions
+	cp := newClientProtocol(ctx, rc, "side-a", "app")
+	cp.sharedKey = make([]byte, 32)
+	cp.versionSent = true
+
+	// The session has failed, and the client knows it.
+	select {
+	case ev := <-cp.ch:
+		if ev.Error == nil || ev.Error.Error() != faultError {
+			t.Fatalf("the mailbox gave %+v, want the error %q", ev, faultError)
+		}
+	case <-ctx.Done():
+		t.Fatal("the session did not fail")
+	}
+
+	// What Receive and the senders do when verification is refused, or an
+	// offer is not acceptable: say so, and return an error, on which the
+	// deferred goodbye tells the other side unless that has been done.
+	refusal := "invalid offer: negative size"
+	err := cp.WriteAppData(ctx, &genericMessage{Error: &refusal})
+	if err == nil || err.Error() != faultError {
+		t.Fatalf("the refusal returned %v, want %q", err, faultError)
+	}
+	closeRendezvous(ctx, rc, rendezvous.Errory, tellPeerOfFailure(cp, err, "receiver"))
+
+	select {
+	case <-adds:
+	case <-ctx.Done():
+		t.Fatal("the other side was not told")
+	}
+	select {
+	case second := <-adds:
+		t.Fatalf("the other side was told a second time, in phase %v", second["phase"])
+	default:
 	}
 }
 
-// An error from the server that comes after a transfer has succeeded and
-// been reported does not turn it into a failure, and the server is still
-// told goodbye, happily.
-func TestServerErrorAfterASuccessDoesNotUndoIt(t *testing.T) {
-	for _, failing := range []string{"sender", "receiver"} {
-		t.Run(failing, func(t *testing.T) {
-			rs := rendezvousservertest.NewServer()
-			defer rs.Close()
-
-			// For the sender, right after the receiver's answer has
-			// been delivered; for the receiver, right after its answer
-			// has been acked.
-			fault := sessionFault{failAfterPeer: "0"}
-			if failing == "receiver" {
-				fault = sessionFault{failAfterOwn: addOf("0")}
-			}
-			proxy := newFaultProxy(t, rs.WebSocketURL(), fault)
-			sender := Client{RendezvousURL: rs.WebSocketURL()}
-			receiver := Client{RendezvousURL: rs.WebSocketURL()}
-			if failing == "sender" {
-				sender.RendezvousURL = proxy.url
-			} else {
-				receiver.RendezvousURL = proxy.url
-			}
-
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			code, resultCh, err := sender.SendText(ctx, "hello")
-			if err != nil {
-				t.Fatal(err)
-			}
-			text, err := receiveAll(ctx, &receiver, code, false)
-			if err != nil || text != "hello" {
-				t.Fatalf("the receiver got %q, %v", text, err)
-			}
-			select {
-			case result, ok := <-resultCh:
-				if !ok || !result.OK || result.Error != nil {
-					t.Fatalf("the sender reported %+v (sent %v), want success", result, ok)
+// A server that is not a rendezvous server, or stops being one, is reported
+// at once: nothing waits out a time limit for an answer that such a server
+// will not give. Closing the session used to wait ten seconds for it.
+func TestServerThatDoesNotSpeakTheProtocolIsReportedPromptly(t *testing.T) {
+	junk := []byte("<html><body>It works!</body></html>")
+	servers := map[string]func(ctx context.Context, ws *websocket.Conn){
+		"from the start": func(ctx context.Context, ws *websocket.Conn) {
+			ws.Write(ctx, websocket.MessageText, junk)
+			for {
+				if _, _, err := ws.Read(ctx); err != nil {
+					return
 				}
-			case <-ctx.Done():
-				t.Fatal("the sender reported nothing")
 			}
-			select {
-			case result, ok := <-resultCh:
-				if ok {
-					t.Fatalf("the sender reported a second result: %+v", result)
+		},
+		"after the bind": func(ctx context.Context, ws *websocket.Conn) {
+			ws.Write(ctx, websocket.MessageText, []byte(`{"type":"welcome","welcome":{}}`))
+			for {
+				_, data, err := ws.Read(ctx)
+				if err != nil {
+					return
 				}
-			case <-ctx.Done():
-				t.Fatal("the sender's result channel was left open")
+				var m map[string]interface{}
+				json.Unmarshal(data, &m)
+				if m["type"] == "bind" {
+					ack, _ := json.Marshal(map[string]interface{}{"type": "ack", "id": m["id"]})
+					ws.Write(ctx, websocket.MessageText, ack)
+					continue
+				}
+				ws.Write(ctx, websocket.MessageText, junk)
 			}
+		},
+	}
+	calls := map[string]func(ctx context.Context, c *Client) error{
+		"SendText": func(ctx context.Context, c *Client) error {
+			_, _, err := c.SendText(ctx, "hello")
+			return err
+		},
+		"SendFile": func(ctx context.Context, c *Client) error {
+			_, _, err := c.SendFile(ctx, "file.txt", bytes.NewReader([]byte("data")))
+			return err
+		},
+		"Receive": func(ctx context.Context, c *Client) error {
+			_, err := c.Receive(ctx, "4-purple-sausages")
+			return err
+		},
+	}
+	for when, handle := range servers {
+		for name, call := range calls {
+			t.Run(when+"/"+name, func(t *testing.T) {
+				c := Client{RendezvousURL: wsServer(t, handle)}
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
 
-			select {
-			case <-proxy.fired:
-			case <-ctx.Done():
-				t.Fatal("the server's error was never sent")
-			}
-			if closeCmd, _ := proxy.goodbye(t); closeCmd["mood"] != "happy" {
-				t.Fatalf("the %s closed with the mood %v, want happy", failing, closeCmd["mood"])
-			}
-		})
+				start := time.Now()
+				err := call(ctx, &c)
+				took := time.Since(start)
+				if err == nil || !strings.HasPrefix(err.Error(), "JSON unmarshal: ") {
+					t.Fatalf("%s returned %v, want the server's message reported as unreadable", name, err)
+				}
+				if took > 3*time.Second {
+					t.Fatalf("%s took %v to report a server that does not speak the protocol", name, took)
+				}
+			})
+		}
 	}
 }

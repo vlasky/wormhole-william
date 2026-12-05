@@ -89,13 +89,18 @@ func together(t *testing.T, d time.Duration, what string, calls ...func()) {
 }
 
 // waitBlockedIn waits until n goroutines are blocked, on a channel or on
-// the network, inside the function whose name ends with fn. It is how a test knows that a call
-// made in another goroutine is waiting, and where, without waiting a while
-// and hoping.
+// the network, inside the function whose name ends with fn. It is how a test
+// knows that a call made in another goroutine is waiting, and where, without
+// waiting a while and hoping.
+//
+// It reads this from a dump of the goroutines, which depends on how the
+// runtime words their states and means that these tests cannot run in
+// parallel with others. The alternative is a hook in Read at each place
+// where it waits, in the code that is shipped, for the tests alone.
 func waitBlockedIn(t *testing.T, fn string, n int) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
-	buf := make([]byte, 1<<22)
+	buf := make([]byte, 1<<20)
 	for {
 		found := 0
 		for _, stack := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
@@ -114,7 +119,7 @@ func waitBlockedIn(t *testing.T, fn string, n int) {
 		if time.Now().After(deadline) {
 			t.Fatalf("%d goroutines are blocked in %s, want %d", found, fn, n)
 		}
-		time.Sleep(time.Millisecond)
+		time.Sleep(2 * time.Millisecond)
 	}
 }
 
@@ -135,7 +140,7 @@ const (
 func TestReadsAndRejectsTogetherHaveOneWinner(t *testing.T) {
 	setupErr := errors.New("failed to establish connection")
 
-	for i := 0; i < 500; i++ {
+	for i := 0; i < lessUnderRace(500, 200); i++ {
 		var initializes, rejects int32
 		msg := hookedOffer(context.Background(),
 			func() error {
@@ -620,6 +625,13 @@ func TestReadRejectAndCancelTogetherOnRealOffers(t *testing.T) {
 	content := bytes.Repeat([]byte("x"), 50000)
 
 	for i := 0; i < 24; i++ {
+		if raceEnabled && i < 16 && i%8 != 3 && i%8 != 4 {
+			// With the race detector, which makes each transfer
+			// several times as slow, two of the combinations
+			// without a cancellation and all eight with one. All 24
+			// are run without it.
+			continue
+		}
 		kind := []string{"file", "directory"}[i%2]
 		readers := 1 + (i/2)%2
 		rejecters := 1 + (i/4)%2
@@ -779,19 +791,22 @@ func TestContextThatCallsRejectDoesNotDeadlockRead(t *testing.T) {
 	}
 }
 
-// gatedHash is a hash whose first Write waits to be let through.
+// gatedHash is a hash one of whose Writes waits to be let through: the
+// first, or the one after skip others. Read hashes what it is about to
+// return, so this holds a Read where it has its data and has not yet looked
+// at whether the transfer is over.
 type gatedHash struct {
 	hash.Hash
-	once    sync.Once
+	skip    int32
 	entered chan struct{}
 	release chan struct{}
 }
 
 func (g *gatedHash) Write(p []byte) (int, error) {
-	g.once.Do(func() {
+	if atomic.AddInt32(&g.skip, -1) == -1 {
 		close(g.entered)
 		<-g.release
-	})
+	}
 	return g.Hash.Write(p)
 }
 
@@ -851,5 +866,88 @@ func TestFirstErrorThatEndsATransferStands(t *testing.T) {
 	}
 	if err := msg.Reject(); !errors.Is(err, context.Canceled) {
 		t.Fatalf("a later Reject returned %v, want context.Canceled", err)
+	}
+}
+
+// A Read that has the last of the data in hand when the transfer is ended by
+// a cancellation does not go on to tell the sender that all is well: the
+// sender must not hear "ok" for a transfer that the receiver reports as
+// cancelled. Between a cancellation being put on record and the connection
+// being closed there is a moment in which the acknowledgement would still go
+// out, and it used to.
+func TestCancelledTransferIsNotAcknowledged(t *testing.T) {
+	for _, ackOnEOF := range []bool{false, true} {
+		const size = 8
+		msg, peer, peerConn := pipeTransfer(size)
+		if ackOnEOF {
+			msg.AckOnEOF()
+		}
+		gate := &gatedHash{Hash: sha256.New(), entered: make(chan struct{}), release: make(chan struct{})}
+		if ackOnEOF {
+			// The Read that is held is the one after the data, which
+			// reports the end and acknowledges.
+			gate.skip = 1
+		}
+		msg.sha256 = gate
+
+		go peer.writeRecord(bytes.Repeat([]byte("x"), size))
+
+		// what the sender hears next: the acknowledgement, or the end
+		// of the connection
+		heard := make(chan error, 1)
+		go func() {
+			<-gate.entered
+			_, err := peer.readRecord()
+			heard <- err
+		}()
+
+		type readResult struct {
+			n   int
+			err error
+		}
+		last := make(chan readResult, 1)
+		go func() {
+			buf := make([]byte, size)
+			n, err := msg.Read(buf)
+			if ackOnEOF && err == nil {
+				// the Read that would report the end, and acknowledge
+				_, err = msg.Read(buf)
+			}
+			last <- readResult{n, err}
+		}()
+		select {
+		case <-gate.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the Read did not get the data")
+		}
+
+		// The cancellation is on record, and the connection is still
+		// open: where a Read that found the context cancelled is between
+		// its two steps.
+		if err := msg.setReadErr(context.Canceled); err != context.Canceled {
+			t.Fatalf("the transfer had already ended with %v", err)
+		}
+		close(gate.release)
+
+		select {
+		case got := <-last:
+			if ackOnEOF && got.err != context.Canceled {
+				t.Fatalf("AckOnEOF %v: the Read that reports the end returned %v, want context.Canceled", ackOnEOF, got.err)
+			}
+			if !ackOnEOF && (got.n != size || got.err != nil) {
+				t.Fatalf("AckOnEOF %v: the Read that had the data returned %d, %v", ackOnEOF, got.n, got.err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("AckOnEOF %v: the Read is still trying to acknowledge a cancelled transfer", ackOnEOF)
+		}
+		select {
+		case err := <-heard:
+			if err == nil {
+				t.Fatalf("AckOnEOF %v: the sender was sent an acknowledgement of a cancelled transfer", ackOnEOF)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("AckOnEOF %v: the connection was left open", ackOnEOF)
+		}
+		peerConn.Close()
 	}
 }
