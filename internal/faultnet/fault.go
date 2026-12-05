@@ -144,3 +144,10 @@ func (r *recorder) hit(tag, step string) *Rule {
 	}
 	return nil
 }
+
+// Reset forgets the rules and the trace.
+func (r *recorder) Reset() {
+	r.recMu.Lock()
+	defer r.recMu.Unlock()
+	r.rules, r.trace = nil, nil
+}
