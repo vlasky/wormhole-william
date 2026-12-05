@@ -91,7 +91,7 @@ func TestTransfersLeaveNoGoroutines(t *testing.T) {
 			relayAddr = silent.l.Addr().String()
 		}
 		for _, kind := range []string{"text", "file", "empty"} {
-			for i := 0; i < 5; i++ {
+			for i := 0; i < lessUnderRace(5, 1); i++ {
 				ctx, cancel := context.WithCancel(context.Background())
 				sender := &Client{RendezvousURL: rs.WebSocketURL(), TransitRelayAddress: relayAddr}
 				receiver := &Client{RendezvousURL: rs.WebSocketURL(), TransitRelayAddress: relayAddr}

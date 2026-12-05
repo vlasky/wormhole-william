@@ -930,6 +930,10 @@ func newTestRelayServer() *testRelayServer {
 		streams: make(map[string]net.Conn),
 	}
 
+	// run is counted too: the connections it adds to the count are then
+	// never added while close may already be waiting for the count to
+	// reach zero, which the race detector reports.
+	rs.wg.Add(1)
 	go rs.run()
 	return rs
 }
@@ -940,6 +944,7 @@ func (ts *testRelayServer) close() {
 }
 
 func (ts *testRelayServer) run() {
+	defer ts.wg.Done()
 	for {
 		conn, err := ts.l.Accept()
 		if err != nil {

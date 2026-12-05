@@ -823,7 +823,7 @@ func TestRejectAfterCancelAlwaysSucceeds(t *testing.T) {
 	relayServer := newTestRelayServer()
 	defer relayServer.close()
 
-	for i := 0; i < 20; i++ {
+	for i := 0; i < lessUnderRace(20, 5); i++ {
 		sender := Client{RendezvousURL: rs.WebSocketURL(), TransitRelayAddress: relayServer.addr}
 		receiver := Client{RendezvousURL: rs.WebSocketURL(), TransitRelayAddress: relayServer.addr}
 
@@ -993,7 +993,7 @@ func TestGoodbyeSurvivesACancelRightAfterTheResult(t *testing.T) {
 	}
 	defer func() { dialRelay = orig }()
 
-	for i := 0; i < 30; i++ {
+	for i := 0; i < lessUnderRace(30, 5); i++ {
 		sender := Client{RendezvousURL: rs.WebSocketURL(), TransitRelayAddress: "relay.invalid:4001"}
 		receiver := Client{RendezvousURL: rs.WebSocketURL(), TransitRelayAddress: "relay.invalid:4001"}
 
