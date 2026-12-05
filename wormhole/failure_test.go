@@ -1145,3 +1145,145 @@ func TestCancelWhileSettingUpAnEmptyFileIsNotACleanEnd(t *testing.T) {
 	}
 	wantSendFailure(t, resultCh, 5*time.Second)
 }
+
+// addRefusingProxy stands between a client and the rendezvous server at url
+// and answers the client's adds of the phases that refuse picks out as the
+// server does a command it will not carry out: with an ack, and then an
+// error that quotes the command. Everything else is passed on.
+func addRefusingProxy(t *testing.T, url, reason string, refuse func(phase string) bool) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		client, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer client.CloseNow()
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		server, _, err := websocket.Dial(ctx, url, nil)
+		if err != nil {
+			return
+		}
+		defer server.CloseNow()
+
+		go func() {
+			defer cancel()
+			for {
+				typ, data, err := server.Read(ctx)
+				if err != nil || client.Write(ctx, typ, data) != nil {
+					return
+				}
+			}
+		}()
+		for {
+			typ, data, err := client.Read(ctx)
+			if err != nil {
+				return
+			}
+			var m map[string]interface{}
+			if json.Unmarshal(data, &m) == nil && m["type"] == "add" {
+				if phase, _ := m["phase"].(string); refuse(phase) {
+					ack, _ := json.Marshal(map[string]interface{}{"type": "ack", "id": m["id"]})
+					refusal, _ := json.Marshal(map[string]interface{}{"type": "error", "error": reason, "orig": m})
+					if client.Write(ctx, websocket.MessageText, ack) != nil || client.Write(ctx, websocket.MessageText, refusal) != nil {
+						return
+					}
+					continue
+				}
+			}
+			if server.Write(ctx, typ, data) != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return "ws" + strings.TrimPrefix(srv.URL, "http")
+}
+
+// whichAdds are the stages of a transfer at which the tests below have the
+// server start refusing a side's messages.
+var whichAdds = map[string]func(phase string) bool{
+	"from the start":         func(string) bool { return true },
+	"after the key exchange": func(phase string) bool { return phase != "pake" },
+	"after the versions":     func(phase string) bool { return phase != "pake" && phase != "version" },
+}
+
+// A sender whose messages the rendezvous server refuses reports the
+// transfer as failed, with the server's reason. The server acks a message
+// before it refuses it, so the sender used to take each one for delivered
+// and wait for an answer that could not come.
+func TestSenderReportsTheServerRefusingItsMessages(t *testing.T) {
+	const reason = "must open mailbox before adding"
+	for name, refuse := range whichAdds {
+		t.Run(name, func(t *testing.T) {
+			rs := rendezvousservertest.NewServer()
+			defer rs.Close()
+
+			sender := Client{RendezvousURL: addRefusingProxy(t, rs.WebSocketURL(), reason, refuse)}
+			receiver := Client{RendezvousURL: rs.WebSocketURL()}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			code, resultCh, err := sender.SendText(ctx, "hello")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// The receiver gets nothing it can use and waits until it is
+			// cancelled.
+			recvCtx, recvCancel := context.WithCancel(ctx)
+			recvDone := make(chan struct{})
+			go func() {
+				defer close(recvDone)
+				receiver.Receive(recvCtx, code)
+			}()
+			defer func() {
+				recvCancel()
+				<-recvDone
+			}()
+
+			err = wantSendFailure(t, resultCh, 15*time.Second)
+			if want := "rendezvous server error: " + reason; err.Error() != want {
+				t.Fatalf("sender reported %v, want %q", err, want)
+			}
+		})
+	}
+}
+
+// The same for a receiver: Receive returns the server's reason.
+func TestReceiverReportsTheServerRefusingItsMessages(t *testing.T) {
+	const reason = "must open mailbox before adding"
+	for name, refuse := range whichAdds {
+		t.Run(name, func(t *testing.T) {
+			rs := rendezvousservertest.NewServer()
+			defer rs.Close()
+
+			sender := Client{RendezvousURL: rs.WebSocketURL()}
+			receiver := Client{RendezvousURL: addRefusingProxy(t, rs.WebSocketURL(), reason, refuse)}
+
+			// The sender is left waiting, and is cancelled at the end.
+			sendCtx, sendCancel := context.WithCancel(context.Background())
+			code, resultCh, err := sender.SendFile(sendCtx, "file.txt", bytes.NewReader([]byte("data")))
+			if err != nil {
+				sendCancel()
+				t.Fatal(err)
+			}
+			defer func() {
+				sendCancel()
+				<-resultCh
+			}()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			msg, err := receiver.Receive(ctx, code)
+			if err == nil {
+				// The offer came: the refusal is then met on the way to
+				// the data.
+				_, err = io.ReadAll(msg)
+			}
+			if want := "rendezvous server error: " + reason; err == nil || err.Error() != want {
+				t.Fatalf("receiver reported %v, want %q", err, want)
+			}
+		})
+	}
+}

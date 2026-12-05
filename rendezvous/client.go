@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,6 +36,7 @@ func NewClient(url, sideID, appID string, opts ...ClientOption) *Client {
 		pendingMailboxWaiters: make(map[uint32]chan int),
 
 		pendingMsgWaiters: make(map[uint32]chan uint32),
+		awaited:           make(map[string]bool),
 		done:              make(chan struct{}),
 		sendCmd:           make(chan struct{}, 1),
 	}
@@ -103,6 +105,12 @@ type Client struct {
 	// most recently written to the server.
 	inFlightID  string
 	inFlightSeq uint64
+	// awaited holds, under pendingMsgMu, the id of every command whose
+	// caller is still waiting for its ack or its reply, and whether a
+	// refusal of it is in pendingMsgs. There is at most one such command
+	// for each kind of reply and one more waiting for its ack. No other
+	// "error" message from the server is kept.
+	awaited map[string]bool
 
 	// readErr is set, under pendingMsgMu, when readMessages stops. From
 	// then on no message can arrive, and waiters are told so instead of
@@ -739,6 +747,8 @@ func (c *Client) request(ctx context.Context, msg, reply interface{}) error {
 	if err != nil && gaveUp(ctx, err) {
 		c.abandon(&abandonedCmd{seq: seq, id: id, replyType: replyType, replyOwed: true})
 	}
+	// after abandon: see sendCommand
+	c.stopAwaiting(id)
 	return err
 }
 
@@ -773,13 +783,9 @@ func (c *Client) sendCommand(ctx context.Context, msg interface{}, replyType str
 		}
 	}()
 
-	id, err := c.prepareMsg(msg)
-	for err == nil && c.idInUse(id) {
-		// The ids are short and random. One under which the server
-		// still has something to say about an earlier command would
-		// have that taken for, or this command's answer dropped as,
-		// the other's.
-		id, err = c.prepareMsg(msg)
+	id, err := c.freeID()
+	if err == nil {
+		err = c.prepareMsg(msg, id)
 	}
 	if err != nil {
 		return "", 0, &notSentError{err}
@@ -801,7 +807,17 @@ func (c *Client) sendCommand(ctx context.Context, msg interface{}, replyType str
 	seq := c.cmdSeq
 	c.pendingMsgMu.Lock()
 	c.inFlightID, c.inFlightSeq = id, seq
+	c.awaited[id] = false
 	c.pendingMsgMu.Unlock()
+	// A command with a reply is waited on until request has that too.
+	// This runs after any abandon below, which is what a refusal that
+	// comes later is then matched against.
+	awaitReply := false
+	defer func() {
+		if !awaitReply {
+			c.stopAwaiting(id)
+		}
+	}()
 	earlier := append([]string(nil), c.recentIDs...)
 	c.recentIDs = append(c.recentIDs, id)
 	if len(c.recentIDs) > 8 {
@@ -870,6 +886,7 @@ func (c *Client) sendCommand(ctx context.Context, msg interface{}, replyType str
 		return "", 0, fmt.Errorf("got ack for different message. got %s send: %+v", ack.ID, msg)
 	}
 
+	awaitReply = replyType != ""
 	return id, seq, nil
 }
 
@@ -897,31 +914,119 @@ func NotSent(err error) bool {
 	return errors.As(err, &notSent)
 }
 
-// idInUse reports whether the server may still send something under id for
-// an earlier command: one that was given up on and is not yet answered in
-// full, or one whose refusal came after its ack and has not been read.
-func (c *Client) idInUse(id string) bool {
+// freeID returns an id for a new command: one under which the server cannot
+// still have something to say about an earlier command, which would have
+// that taken for, or this command's answer dropped as, the other's. Those
+// are the ids of the commands that were given up on and are not yet answered
+// in full, and of the commands still being waited on.
+//
+// The ids are two random bytes. The first one tried is random; if it is
+// taken the ones after it are tried in turn, so that the search ends, with
+// an error when every id is taken.
+func (c *Client) freeID() (string, error) {
 	c.pendingMsgMu.Lock()
 	defer c.pendingMsgMu.Unlock()
+
+	inUse := make(map[string]bool, len(c.abandoned)+len(c.awaited))
 	for _, cmd := range c.abandoned {
-		if cmd.id == id {
-			return true
+		inUse[cmd.id] = true
+	}
+	for id := range c.awaited {
+		inUse[id] = true
+	}
+
+	first, err := strconv.ParseUint(crypto.RandHex(2), 16, 16)
+	if err != nil {
+		return "", err
+	}
+	for i := uint64(0); i < 1<<16; i++ {
+		id := fmt.Sprintf("%04x", uint16(first+i))
+		if !inUse[id] {
+			return id, nil
 		}
 	}
+	return "", errors.New("no request id is free: too many commands are unanswered")
+}
+
+// stopAwaiting records that nobody is waiting on the command with the given
+// id any more, and drops a refusal of it that nobody took.
+func (c *Client) stopAwaiting(id string) {
+	c.pendingMsgMu.Lock()
+	defer c.pendingMsgMu.Unlock()
+
+	refused := c.awaited[id]
+	delete(c.awaited, id)
+	if !refused {
+		return
+	}
+	kept := c.pendingMsgs[:0:0]
 	for _, pending := range c.pendingMsgs {
-		if pending.msgType != "error" {
-			continue
+		if pending.msgType == "error" {
+			if _, _, origID := quotedCommand(pending.raw); origID == id {
+				continue
+			}
 		}
-		var serverErr msgs.Error
-		if json.Unmarshal(pending.raw, &serverErr) != nil {
-			continue
-		}
-		orig, _ := serverErr.Orig.(map[string]interface{})
-		if origID, _ := orig["id"].(string); origID == id {
-			return true
-		}
+		kept = append(kept, pending)
 	}
-	return false
+	c.pendingMsgs = kept
+}
+
+// quotedCommand returns the reason of an "error" message from the server,
+// and the type and id of the command it quotes.
+func quotedCommand(raw []byte) (reason, cmdType, id string) {
+	var serverErr msgs.Error
+	if json.Unmarshal(raw, &serverErr) != nil {
+		return "", "", ""
+	}
+	orig, _ := serverErr.Orig.(map[string]interface{})
+	cmdType, _ = orig["type"].(string)
+	id, _ = orig["id"].(string)
+	return serverErr.Error, cmdType, id
+}
+
+// hasReply lists the commands that the server answers with more than an
+// ack. Their caller waits for that answer, and gets the server's refusal in
+// its place.
+var hasReply = map[string]bool{
+	"allocate": true,
+	"claim":    true,
+	"release":  true,
+	"list":     true,
+	"close":    true,
+}
+
+// errorArrived is called by the reader for every "error" message, with
+// pendingMsgMu held. It reports whether the message is to be kept for the
+// caller of the command it quotes, or, with fatal, that it ends the session.
+// Otherwise the message is dropped.
+//
+// The server acks a command before it refuses it. For bind, open and add
+// the ack is all the caller waits for, so their refusal has nobody to go
+// to, and what the caller was told had been done was not. The same goes for
+// an error that does not say which command it is about. Nothing that
+// follows can be relied on: every waiter and every later call is given the
+// error, as the reference client does with any error from the server. This
+// is so whether or not the caller had given up on the command by then: it
+// does not depend on which of the ack and the caller's cancel came first.
+//
+// The refusal of a command with a reply is kept only while its caller waits,
+// and only once. One for a command that was given up on is dropped, as is
+// one for a command that nobody knows: it can no longer change what any
+// caller is told. So the refusals that are kept are never more than the
+// commands being waited on.
+func (c *Client) errorArrived(raw []byte) (keep bool, fatal error) {
+	reason, cmdType, id := quotedCommand(raw)
+	if !hasReply[cmdType] || id == "" {
+		return false, &serverError{reason}
+	}
+	if c.dropIfAbandoned("error", raw) {
+		return false, nil
+	}
+	if refused, waiting := c.awaited[id]; waiting && !refused {
+		c.awaited[id] = true
+		return true, nil
+	}
+	return false, nil
 }
 
 // ackArrived is called by the reader for every ack, before anything that
@@ -957,6 +1062,11 @@ func (c *Client) abandon(cmd *abandonedCmd) {
 	c.pendingMsgMu.Lock()
 	defer c.pendingMsgMu.Unlock()
 
+	if c.readErr != nil {
+		// Nothing more will be taken from the server, so nothing is
+		// owed, and there is nothing left to clear these away.
+		return
+	}
 	c.abandoned = append(c.abandoned, cmd)
 
 	kept := c.pendingMsgs[:0:0]
@@ -1026,14 +1136,11 @@ func (c *Client) dropIfAbandoned(msgType string, raw []byte) bool {
 }
 
 // prepareMsg populates the ID and Type fields for a message.
-// It returns the ID string or an error.
-func (c *Client) prepareMsg(msg interface{}) (string, error) {
-	id := crypto.RandHex(2)
-
+func (c *Client) prepareMsg(msg interface{}, id string) error {
 	ptr := reflect.TypeOf(msg)
 
 	if ptr.Kind() != reflect.Ptr {
-		return "", errors.New("msg must be a pointer")
+		return errors.New("msg must be a pointer")
 	}
 
 	st := ptr.Elem()
@@ -1049,7 +1156,7 @@ func (c *Client) prepareMsg(msg interface{}) (string, error) {
 		if field.Name == "Type" {
 			msgType, _ := field.Tag.Lookup("rendezvous_value")
 			if msgType == "" {
-				return "", errors.New("type filed missing rendezvous_value struct tag")
+				return errors.New("type filed missing rendezvous_value struct tag")
 			}
 			ff := val.Field(i)
 			ff.SetString(msgType)
@@ -1062,10 +1169,10 @@ func (c *Client) prepareMsg(msg interface{}) (string, error) {
 	}
 
 	if !foundID || !foundType {
-		return id, errors.New("msg type missing required field(s): Type and/or ID")
+		return errors.New("msg type missing required field(s): Type and/or ID")
 	}
 
-	return id, nil
+	return nil
 }
 
 func (c *Client) agentID() (string, string) {
@@ -1196,9 +1303,19 @@ func (c *Client) readMessages(ctx context.Context, ws *websocket.Conn, grace tim
 	})
 	defer stopWatching()
 
+	// refused is set once the server has refused something that ends the
+	// session. The connection itself still works, and the caller may want
+	// to say goodbye on it: it is kept for grace, or until Close. What the
+	// server sends meanwhile is read and thrown away, so that it does not
+	// back up and stop the server from reading the goodbye.
+	refused := false
+
 	for {
 		_, msg, err := ws.Read(readCtx)
 		if err != nil {
+			if refused {
+				break
+			}
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				// However the connection ended, the caller had
 				// already given up on it.
@@ -1208,6 +1325,9 @@ func (c *Client) readMessages(ctx context.Context, ws *websocket.Conn, grace tim
 			stopErr = wrappedErr
 			c.closeWithError(wrappedErr)
 			break
+		}
+		if refused {
+			continue
 		}
 
 		var genericMsg msgs.GenericServerMsg
@@ -1255,7 +1375,19 @@ func (c *Client) readMessages(ctx context.Context, ws *websocket.Conn, grace tim
 			if genericMsg.Type == "ack" {
 				c.ackArrived(msg)
 			}
-			if c.dropIfAbandoned(genericMsg.Type, msg) {
+			if genericMsg.Type == "error" {
+				keep, fatal := c.errorArrived(msg)
+				if !keep {
+					c.pendingMsgMu.Unlock()
+					if fatal != nil {
+						refused = true
+						c.closeWithError(fatal)
+						c.stopWaiters(fatal)
+						defer time.AfterFunc(grace, stopReading).Stop()
+					}
+					continue
+				}
+			} else if c.dropIfAbandoned(genericMsg.Type, msg) {
 				c.pendingMsgMu.Unlock()
 				continue
 			}
