@@ -625,6 +625,73 @@ func TestRefusedCloseEndsTheGoodbye(t *testing.T) {
 	}
 }
 
+// raw sends the client a frame as it is, which need not be JSON.
+func (d *drivenServer) raw(frame string) {
+	d.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), drivenWait)
+	defer cancel()
+	if err := d.conn.Write(ctx, websocket.MessageText, []byte(frame)); err != nil && !errors.Is(err, net.ErrClosed) {
+		d.t.Fatalf("server write: %v", err)
+	}
+}
+
+// A server that stops making sense while Close is waiting for it is not
+// waited on any further, just as one that had stopped making sense before
+// Close was called: Close ends the connection and returns the reason, well
+// within its time limit. The code before the session could fail stopped
+// reading at such a frame, which ended Close at once; 42fd6a6 kept reading,
+// and Close then waited out its limit of ten seconds.
+func TestUndecodableMessageDuringCloseEndsIt(t *testing.T) {
+	for _, when := range []string{"in answer to the close", "between the ack and the closed"} {
+		t.Run(when, func(t *testing.T) {
+			d := newDrivenServer(t)
+			c := d.connect()
+			ctx, cancel := context.WithTimeout(context.Background(), drivenWait)
+			defer cancel()
+			events := c.MsgChan(ctx)
+
+			// far longer than this test lets Close take
+			defer func(orig time.Duration) { closeTimeout = orig }(closeTimeout)
+			closeTimeout = time.Minute
+
+			start := time.Now()
+			closing := async(func() error { return c.Close(ctx, Happy) })
+			closeCmd := d.expect("close")
+			if when == "between the ack and the closed" {
+				d.ack(closeCmd)
+				waitAwaiting(t, c, "closed")
+			} else {
+				waitAwaiting(t, c, "")
+			}
+			d.raw("<html>It works!</html>")
+
+			err := result(t, "Close", closing)
+			if err == nil || !strings.HasPrefix(err.Error(), "JSON unmarshal: ") {
+				t.Fatalf("Close returned %v, want the server's message reported as unreadable", err)
+			}
+			if took := time.Since(start); took > 5*time.Second {
+				t.Fatalf("Close took %v over a server that had stopped making sense", took)
+			}
+			select {
+			case <-d.ended:
+			case <-time.After(drivenWait):
+				t.Fatal("the connection was not closed")
+			}
+			// A listener is told of the failure if it was taking events
+			// at that moment, and then let go.
+			if ev, ok := <-events; ok {
+				if ev.Error == nil || !strings.HasPrefix(ev.Error.Error(), "JSON unmarshal: ") {
+					t.Fatalf("the listener got %+v, want the failure or the channel closed", ev)
+				}
+				wantClosed(t, events)
+			}
+			if awaited, _ := onBooks(c); awaited != 0 {
+				t.Fatalf("the client still has %d commands on its books as waited on", awaited)
+			}
+		})
+	}
+}
+
 // The protocol does not say that a command's ack comes before its reply.
 // A reply that comes first is the command's all the same; the code before
 // this kept everything it was sent and so took it too.

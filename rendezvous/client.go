@@ -178,7 +178,8 @@ type Client struct {
 	failAt  int
 	// failUnintelligible is set with failErr when the session failed
 	// because the server sent something that is not the protocol. Such a
-	// server is not waited on for the confirmation of a close.
+	// server is not waited on for the confirmation of a close, whether it
+	// failed before the close was sent or while Close was waiting.
 	failUnintelligible bool
 
 	// readErr is set, under pendingMsgMu, when readMessages stops. It is
@@ -455,10 +456,11 @@ func (e *serverError) Error() string {
 // It ends, in this order of preference, when the server acked a command
 // that was never sent while this one was waiting for its ack; when what it
 // waits for has come; when the server has refused the command; when the
-// session has failed, unless w is the goodbye; when the reader has stopped, since nothing more
-// can come; or when ctx is done. So an answer that arrived is returned even
-// if the session failed or the connection was lost straight after it: the
-// loss is reported by the next call.
+// session has failed, unless w is the goodbye and the server can still be
+// expected to answer it, see failUnintelligible; when the reader has stopped,
+// since nothing more can come; or when ctx is done. So an answer that arrived
+// is returned even if the session failed or the connection was lost straight
+// after it: the loss is reported by the next call.
 func (c *Client) await(ctx context.Context, w *awaitedCmd, reply interface{}) error {
 	for {
 		var (
@@ -477,7 +479,7 @@ func (c *Client) await(ctx context.Context, w *awaitedCmd, reply interface{}) er
 			arrived, raw = true, w.reply
 		case w.refusal != nil:
 			err = w.refusal
-		case c.failErr != nil && !w.goodbye:
+		case c.failErr != nil && (!w.goodbye || c.failUnintelligible):
 			err = c.failErr
 		case c.readErr != nil:
 			err, stopped = c.readErr, true
@@ -788,7 +790,8 @@ const (
 //
 // It does so on a session that has failed as well: the server is told, and
 // is waited for as usual, unless the session failed because what the server
-// sent could not be decoded: such a server is told and not waited for. Close
+// sent could not be decoded: such a server is told and not waited for, or
+// no longer waited for if that came while Close was waiting. Close
 // then returns the error that failed the session, whenever in the session
 // that came, and otherwise what went wrong with the goodbye itself.
 func (c *Client) Close(ctx context.Context, mood Mood) error {
