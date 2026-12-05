@@ -105,18 +105,18 @@ func TestHarnessPairs(t *testing.T) {
 					// closed; give the pair a moment together first.
 					timer := time.NewTimer(rvDeadline + rvBound + closeTimeout)
 					returned := 0
-					closed := false
+					closeSoon := func() {
+						time.Sleep(2 * time.Millisecond)
+						c.Close(context.Background(), Happy)
+						cancel()
+					}
+					together := time.AfterFunc(20*time.Millisecond, closeSoon)
 					for returned < 2 {
 						select {
 						case <-done:
 							returned++
-							if returned == 1 && !closed {
-								closed = true
-								go func() {
-									time.Sleep(2 * time.Millisecond)
-									c.Close(context.Background(), Happy)
-									cancel()
-								}()
+							if returned == 1 && together.Stop() {
+								go closeSoon()
 							}
 						case <-timer.C:
 							t.Fatalf("iteration %d: %d of the two calls had not returned %v after the context ended:\n%s",
@@ -124,6 +124,7 @@ func TestHarnessPairs(t *testing.T) {
 						}
 					}
 					timer.Stop()
+					together.Stop()
 					cancel()
 					closeDone := make(chan struct{})
 					go func() {

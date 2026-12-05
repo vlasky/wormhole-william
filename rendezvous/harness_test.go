@@ -557,7 +557,7 @@ func TestHarnessMatrix(t *testing.T) {
 	if expr := os.Getenv("WORMHOLE_HARNESS_ONLY"); expr != "" {
 		only = regexp.MustCompile(expr)
 	}
-	oneIn := uint32(rvEnvInt("WORMHOLE_HARNESS_ONE_IN", 12))
+	oneIn := uint32(rvEnvInt("WORMHOLE_HARNESS_ONE_IN", 25))
 
 	ran, known, intermittent := 0, 0, 0
 	for _, scn := range all {

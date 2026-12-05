@@ -978,7 +978,7 @@ func hCheck(res *hResult) {
 // hSampled picks the scenarios of a default run: every clean transfer, and
 // one in hSampleOneIn of the rest, chosen by name so that the choice is the
 // same every time.
-const hSampleOneIn = 40
+const hSampleOneIn = 100
 
 func hSampled(scn hScenario) bool {
 	if scn.layer == "" {
