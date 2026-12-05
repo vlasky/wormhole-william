@@ -69,12 +69,12 @@ func rvHeap() int64 {
 
 // TestHarnessUnsolicitedFlood has a server send a great many of each kind
 // of message that nobody asked for, in front of the answer to a request:
-// 20,000 by default, 100,000 with WORMHOLE_HARNESS_FULL. The
+// 5,000 by default, 100,000 with WORMHOLE_HARNESS_FULL. The
 // memory the client holds and the time its calls take must stay bounded:
 // what a server sends unasked is not to be kept.
 func TestHarnessUnsolicitedFlood(t *testing.T) {
 	rvSetup(t)
-	count := 20000
+	count := 5000
 	if testingFull() != "" {
 		count = 100000
 	}

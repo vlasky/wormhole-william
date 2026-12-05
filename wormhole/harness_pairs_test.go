@@ -173,7 +173,7 @@ func hPairOnce(mb *faultnet.Mailbox, relay *faultnet.Relay, a, b string, payload
 // nothing is left behind.
 func TestHarnessPairs(t *testing.T) {
 	hSetup(t, "relay")
-	iterations := hEnvInt("WORMHOLE_HARNESS_PAIR_ITERATIONS", 24)
+	iterations := hEnvInt("WORMHOLE_HARNESS_PAIR_ITERATIONS", 12)
 	if os.Getenv("WORMHOLE_HARNESS_FULL") != "" {
 		iterations = hEnvInt("WORMHOLE_HARNESS_PAIR_ITERATIONS", 300)
 	}

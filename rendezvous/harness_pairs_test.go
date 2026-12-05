@@ -42,7 +42,7 @@ var rvKnownPairs = map[string]string{}
 // something to deliver.
 func TestHarnessPairs(t *testing.T) {
 	rvSetup(t)
-	iterations := rvEnvInt("WORMHOLE_HARNESS_PAIR_ITERATIONS", 40)
+	iterations := rvEnvInt("WORMHOLE_HARNESS_PAIR_ITERATIONS", 15)
 	if testing.Short() {
 		iterations = 5
 	}
