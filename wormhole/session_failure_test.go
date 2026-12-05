@@ -37,7 +37,15 @@ const (
 	faultLost = "lost"
 	// a message that makes no sense comes over the mailbox
 	faultJunkMessage = "junk"
+	// the server sends something that is not the protocol at all
+	faultUndecodable = "undecodable"
+	// the server refuses, late, the first numbered message that the side
+	// added, which it confirmed long before
+	faultLateRefusal = "late refusal"
 )
+
+// notTheProtocol is a frame that no rendezvous server sends.
+const notTheProtocol = "<html><body>It works!</body></html>"
 
 // sessionFault says what goes wrong with the rendezvous session of one side
 // of a transfer, and when.
@@ -51,6 +59,9 @@ type sessionFault struct {
 	// it does a command it will not carry out. The command is not passed
 	// on.
 	refuse func(cmd map[string]interface{}) bool
+	// garble picks the command that is answered with something that is
+	// not the protocol, and nothing else. The command is not passed on.
+	garble func(cmd map[string]interface{}) bool
 	// how is one of the fault constants; empty means faultStrayError.
 	how string
 	// failAfterOwn picks the command of this side whose ack is waited for.
@@ -72,6 +83,12 @@ type faultProxy struct {
 	// after receives the adds and the close that the side sends from then
 	// on.
 	after chan map[string]interface{}
+	// seen receives what passes before the failure: "peer " and the phase
+	// for each message from the other side that the side is given, and
+	// "ack " and the phase for each ack of a message of its own.
+	seen chan string
+	// gone is closed when the side's connection has ended.
+	gone chan struct{}
 
 	mu sync.Mutex
 	// failNow makes the fault happen now, if it has not happened. It is
@@ -87,13 +104,17 @@ func newFaultProxy(t *testing.T, url string, fault sessionFault) *faultProxy {
 	p := &faultProxy{
 		fired: make(chan struct{}),
 		after: make(chan map[string]interface{}, 64),
+		seen:  make(chan string, 64),
+		gone:  make(chan struct{}),
 	}
+	var goneOnce sync.Once
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		client, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
 		}
 		defer client.CloseNow()
+		defer goneOnce.Do(func() { close(p.gone) })
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
 		server, _, err := websocket.Dial(ctx, url, nil)
@@ -107,6 +128,11 @@ func newFaultProxy(t *testing.T, url string, fault sessionFault) *faultProxy {
 			side    string
 			ackID   string
 			didFire bool
+			// ownAdds holds the phase of each message the side added,
+			// by the id of the command, and firstAdd the first of
+			// them that is numbered.
+			ownAdds  = make(map[string]string)
+			firstAdd map[string]interface{}
 			// ownAcked and peerSeen record that what failAfterOwn and
 			// failAfterPeer name has happened.
 			ownAcked, peerSeen bool
@@ -131,6 +157,17 @@ func newFaultProxy(t *testing.T, url string, fault sessionFault) *faultProxy {
 			case faultJunkMessage:
 				junk, _ := json.Marshal(map[string]interface{}{"type": "message", "side": "nobody", "phase": "junk", "body": "00"})
 				client.Write(ctx, websocket.MessageText, junk)
+			case faultUndecodable:
+				client.Write(ctx, websocket.MessageText, []byte(notTheProtocol))
+			case faultLateRefusal:
+				mu.Lock()
+				orig := firstAdd
+				mu.Unlock()
+				if orig == nil {
+					t.Error("the side has added no numbered message that could be refused late")
+				}
+				refusal, _ := json.Marshal(map[string]interface{}{"type": "error", "error": faultReason, "orig": orig})
+				client.Write(ctx, websocket.MessageText, refusal)
 			default:
 				stray, _ := json.Marshal(map[string]interface{}{"type": "error", "error": faultReason})
 				client.Write(ctx, websocket.MessageText, stray)
@@ -166,7 +203,13 @@ func newFaultProxy(t *testing.T, url string, fault sessionFault) *faultProxy {
 				if fromPeer && phase == fault.failAfterPeer {
 					peerSeen = true
 				}
-				failNow := fault.refuse == nil &&
+				saw := ""
+				if id, _ := m["id"].(string); m["type"] == "ack" && ownAdds[id] != "" {
+					saw = "ack " + ownAdds[id]
+				} else if fromPeer {
+					saw = "peer " + phase
+				}
+				failNow := fault.refuse == nil && fault.garble == nil &&
 					(fault.failAfterOwn != nil || fault.failAfterPeer != "") &&
 					(ownAcked || fault.failAfterOwn == nil) &&
 					(peerSeen || fault.failAfterPeer == "") &&
@@ -178,6 +221,12 @@ func newFaultProxy(t *testing.T, url string, fault sessionFault) *faultProxy {
 				}
 				if client.Write(ctx, typ, data) != nil {
 					return
+				}
+				if saw != "" {
+					select {
+					case p.seen <- saw:
+					default:
+					}
 				}
 				if failNow {
 					happen()
@@ -197,7 +246,15 @@ func newFaultProxy(t *testing.T, url string, fault sessionFault) *faultProxy {
 			if m["type"] == "bind" {
 				side, _ = m["side"].(string)
 			}
-			refuse := false
+			if m["type"] == "add" {
+				id, _ := m["id"].(string)
+				phase, _ := m["phase"].(string)
+				ownAdds[id] = phase
+				if firstAdd == nil && numbered(phase) {
+					firstAdd = m
+				}
+			}
+			refuse, garble := false, false
 			if didFire {
 				if m["type"] == "add" || m["type"] == "close" {
 					select {
@@ -208,11 +265,20 @@ func newFaultProxy(t *testing.T, url string, fault sessionFault) *faultProxy {
 			} else if fault.refuse != nil && fault.refuse(m) {
 				refuse = true
 				fire()
+			} else if fault.garble != nil && fault.garble(m) {
+				garble = true
+				fire()
 			} else if fault.failAfterOwn != nil && fault.failAfterOwn(m) {
 				ackID, _ = m["id"].(string)
 			}
 			mu.Unlock()
 
+			if garble {
+				if client.Write(ctx, websocket.MessageText, []byte(notTheProtocol)) != nil {
+					return
+				}
+				continue
+			}
 			if refuse {
 				ack, _ := json.Marshal(map[string]interface{}{"type": "ack", "id": m["id"]})
 				refusal, _ := json.Marshal(map[string]interface{}{"type": "error", "error": faultReason, "orig": m})
@@ -239,6 +305,22 @@ func (p *faultProxy) failNow() {
 	p.mu.Unlock()
 	if f != nil {
 		f()
+	}
+}
+
+// waitSeen waits until the proxy has passed on what is named: see seen.
+func (p *faultProxy) waitSeen(t *testing.T, what string) {
+	t.Helper()
+	limit := time.After(20 * time.Second)
+	for {
+		select {
+		case saw := <-p.seen:
+			if saw == what {
+				return
+			}
+		case <-limit:
+			t.Fatalf("the transfer did not get as far as %q", what)
+		}
 	}
 }
 
@@ -897,7 +979,7 @@ func TestOtherSideIsToldOfAnErrorOnce(t *testing.T) {
 // at once: nothing waits out a time limit for an answer that such a server
 // will not give. Closing the session used to wait ten seconds for it.
 func TestServerThatDoesNotSpeakTheProtocolIsReportedPromptly(t *testing.T) {
-	junk := []byte("<html><body>It works!</body></html>")
+	junk := []byte(notTheProtocol)
 	servers := map[string]func(ctx context.Context, ws *websocket.Conn){
 		"from the start": func(ctx context.Context, ws *websocket.Conn) {
 			ws.Write(ctx, websocket.MessageText, junk)

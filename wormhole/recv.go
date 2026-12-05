@@ -273,16 +273,23 @@ func (c *Client) Receive(ctx context.Context, code string) (fr *IncomingMessage,
 		// sides need only each other: the connection to the server may
 		// be lost, the server may report some other error, or a message
 		// that makes no sense may come over the mailbox, and the
-		// transfer can still be made.
+		// transfer can still be made. A sender that gives up is heard
+		// for as long as the connection to the server lasts, also once
+		// the session has failed.
 		tryCtx, stopTrying := context.WithCancelCause(connectCtx)
 		defer stopTrying(nil)
 		go func() {
+			// This returns when the session fails; it is not an answer
+			// that is waited for.
 			var never answerMsg
 			err := collector.waitFor(&never)
+			if phase, refused := rendezvous.RefusedMessage(err); refused && phase == answerPhase {
+				stopTrying(err)
+				return
+			}
+			err = collector.waitForEnd()
 			var fromPeer *peerError
 			if errors.As(err, &fromPeer) {
-				stopTrying(err)
-			} else if phase, refused := rendezvous.RefusedMessage(err); refused && phase == answerPhase {
 				stopTrying(err)
 			}
 		}()

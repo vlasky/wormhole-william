@@ -347,6 +347,17 @@ func (c *msgCollector) closeWithErr(err error) {
 	}
 }
 
+// waitForEnd waits until the collector has ended, and returns what ended
+// it: nil when its owner closed it. An error from the other side ends it
+// whenever it comes while the rendezvous connection lasts, also after the
+// session has failed, when waitFor no longer waits.
+func (c *msgCollector) waitForEnd() error {
+	<-c.done
+	c.closeMu.Lock()
+	defer c.closeMu.Unlock()
+	return c.endErr
+}
+
 func (c *msgCollector) waitFor(msg collectable) error {
 	msgValue := reflect.ValueOf(msg)
 	if msgValue.Kind() != reflect.Ptr {
@@ -419,16 +430,19 @@ func (c *msgCollector) collect(ctx context.Context, ch <-chan rendezvous.Mailbox
 		}
 	}
 
-	// noMore is set once no further message can arrive: the rendezvous
-	// connection is gone, which is also what cancelling the context does
-	// to it. Whoever is waiting is
+	// noMore is set once no further message is taken: the rendezvous
+	// session has failed, or the connection is gone, which is also what
+	// cancelling the context does to it. Whoever is waiting is
 	// told, and so is anyone who asks later, but a message that did arrive
 	// first is still handed out: the peer's answer must not be lost
 	// because the connection dropped right after delivering it.
+	//
+	// A session that has failed may still deliver, and its channel stays
+	// open. It is still read, for one thing only: an error from the other
+	// side, which ends the collector with that error, see waitForEnd.
 	var noMore error
 	stopReceiving := func(e error) {
 		noMore = e
-		ch = nil
 
 		for t, waiter := range waiters {
 			waiter.result <- collectResult{
@@ -440,7 +454,7 @@ func (c *msgCollector) collect(ctx context.Context, ch <-chan rendezvous.Mailbox
 	}
 
 	for {
-		if noMore != nil && len(pendingMsgs) == 0 {
+		if noMore != nil && ch == nil && len(pendingMsgs) == 0 {
 			// Nothing more can arrive and nothing is held for anyone:
 			// whoever asks from now on gets the error without this
 			// goroutine, which would otherwise stay until someone
@@ -483,16 +497,33 @@ func (c *msgCollector) collect(ctx context.Context, ch <-chan rendezvous.Mailbox
 			}
 		case gotMsg, ok := <-ch:
 			if !ok {
-				err := ctx.Err()
-				if err == nil {
-					err = errors.New("rendezvous connection closed")
+				ch = nil
+				if noMore == nil {
+					err := ctx.Err()
+					if err == nil {
+						err = errors.New("rendezvous connection closed")
+					}
+					stopReceiving(err)
 				}
-				stopReceiving(err)
 				continue
 			}
 			if gotMsg.Error != nil {
-				stopReceiving(gotMsg.Error)
+				// the first reason stands
+				if noMore == nil {
+					stopReceiving(gotMsg.Error)
+				}
 				continue
+			}
+			if noMore != nil {
+				var msg genericMessage
+				if _, err := strconv.Atoi(gotMsg.Phase); err != nil {
+					continue
+				}
+				if openAndUnmarshal(&msg, gotMsg, c.sharedKey) != nil || msg.Error == nil {
+					continue
+				}
+				errorResult(&peerError{msg: *msg.Error})
+				return
 			}
 
 			if _, err := strconv.Atoi(gotMsg.Phase); err != nil {
