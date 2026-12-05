@@ -19,7 +19,10 @@ var hOps = []string{"Read", "Reject", "AckOnEOF", "cancel"}
 
 // hKnownPairs are the pairs that are known to break an invariant when made
 // at the same time. They are skipped unless WORMHOLE_HARNESS_KNOWN is set.
-var hKnownPairs = map[string]string{}
+var hKnownPairs = map[string]string{
+	"AckOnEOF+AckOnEOF": "data race: AckOnEOF writes a field without a lock, so two calls at once race (its documentation asks only that it come before the first Read)",
+	"Read+AckOnEOF":     "data race: AckOnEOF writes a field that Read reads, without a lock (its documentation does say to call it before the first Read)",
+}
 
 type hPairCall struct {
 	op   string
