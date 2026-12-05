@@ -255,14 +255,18 @@ func (c *Client) Receive(ctx context.Context, code string) (fr *IncomingMessage,
 
 		// While we try to connect, the sender may give up, and say so
 		// over the mailbox. Without this we kept trying a sender that
-		// had gone until the attempts timed out.
+		// had gone until the attempts timed out. The same goes for the
+		// rendezvous session failing or being lost: the server may have
+		// refused the answer we just sent, so that the sender never
+		// had it and is not coming, and the sender's own failure could
+		// no longer be heard. Whatever ends the collector ends the
+		// attempts, except our own closing of it when this returns.
 		tryCtx, stopTrying := context.WithCancelCause(connectCtx)
 		defer stopTrying(nil)
 		go func() {
 			var never answerMsg
 			err := collector.waitFor(&never)
-			var fromPeer *peerError
-			if errors.As(err, &fromPeer) {
+			if err != nil && err != errCollectorClosed {
 				stopTrying(err)
 			}
 		}()
@@ -272,8 +276,7 @@ func (c *Client) Receive(ctx context.Context, code string) (fr *IncomingMessage,
 			if ctxErr := connectCtx.Err(); ctxErr != nil {
 				return ctxErr
 			}
-			var fromPeer *peerError
-			if cause := context.Cause(tryCtx); errors.As(cause, &fromPeer) {
+			if cause := context.Cause(tryCtx); cause != nil {
 				return cause
 			}
 			if err != nil {
@@ -399,7 +402,9 @@ type IncomingMessage struct {
 	claimed     atomic.Bool
 	stopAbandon func() bool
 
-	// readErr is what every later Read returns. Guarded by mu.
+	// readErr is the error that ended the transfer, which every later Read
+	// returns. It is set once, see setReadErr, except by Reject, which
+	// sets it only when it is not set. Guarded by mu.
 	readErr error
 
 	ctx context.Context
@@ -499,11 +504,16 @@ func (f *IncomingMessage) getReadErr() error {
 	return f.readErr
 }
 
-// setReadErr records the error that every later Read will return.
-func (f *IncomingMessage) setReadErr(err error) {
+// setReadErr records err as the error that ended the transfer, unless one
+// is on record already: the first one stands, since a Read may have returned
+// it. It returns the error on record, which is what the caller is to return.
+func (f *IncomingMessage) setReadErr(err error) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.readErr = err
+	if f.readErr == nil {
+		f.readErr = err
+	}
+	return f.readErr
 }
 
 // beginRead waits for the caller's turn to read, which endRead gives up. It
@@ -549,25 +559,20 @@ func (f *IncomingMessage) endRead() {
 // none and the context is cancelled, that ends it: the transit connection
 // is closed, which also releases a Read that is waiting on it.
 func (f *IncomingMessage) endedOrCancelled() error {
-	f.mu.Lock()
-	if f.readErr != nil {
-		err := f.readErr
-		f.mu.Unlock()
+	if err := f.getReadErr(); err != nil {
 		return err
 	}
 	if f.ctx == nil {
 		// a text message
-		f.mu.Unlock()
 		return nil
 	}
-	err := f.ctx.Err()
-	if err == nil {
-		f.mu.Unlock()
+	// The context is the caller's, and its methods are not called with
+	// mu held: they may do anything, call Reject for one.
+	ctxErr := f.ctx.Err()
+	if ctxErr == nil {
 		return nil
 	}
-	f.readErr = err
-	f.mu.Unlock()
-
+	err := f.setReadErr(ctxErr)
 	f.endTransit()
 	return err
 }
@@ -607,8 +612,7 @@ func (f *IncomingMessage) readCrypt(p []byte) (int, error) {
 		if err != nil {
 			// Remember it: a later Read must get this error again and
 			// not go on to use a transfer that was never set up.
-			f.setReadErr(err)
-			return 0, err
+			return 0, f.setReadErr(err)
 		}
 		if err := f.ctx.Err(); err != nil {
 			// Cancelled while the goodbye to the rendezvous server was
@@ -616,7 +620,7 @@ func (f *IncomingMessage) readCrypt(p []byte) (int, error) {
 			// cancel has closed that connection. For an empty file no
 			// read would find that out, and the acknowledgement that
 			// cannot be sent would pass for a clean end.
-			f.setReadErr(err)
+			err = f.setReadErr(err)
 			f.endTransit()
 			return 0, err
 		}
@@ -635,8 +639,7 @@ func (f *IncomingMessage) readCrypt(p []byte) (int, error) {
 			} else if err == io.EOF {
 				err = io.ErrUnexpectedEOF
 			}
-			f.setReadErr(err)
-			return 0, err
+			return 0, f.setReadErr(err)
 		}
 
 		f.recvCount += int64(len(rec))
@@ -647,8 +650,7 @@ func (f *IncomingMessage) readCrypt(p []byte) (int, error) {
 			// acknowledged.
 			f.endTransit()
 			err := fmt.Errorf("sender sent more than the %d bytes it offered", f.TransferBytes64)
-			f.setReadErr(err)
-			return 0, err
+			return 0, f.setReadErr(err)
 		}
 		f.buf = rec
 	}
@@ -666,7 +668,10 @@ func (f *IncomingMessage) readCrypt(p []byte) (int, error) {
 			return n, nil
 		}
 
-		f.setReadErr(io.EOF)
+		// If the transfer was ended meanwhile, by a Read that found the
+		// context cancelled, that stands, and is what later Reads go
+		// on returning.
+		ended := f.setReadErr(io.EOF)
 
 		sum := f.sha256.Sum(nil)
 		ack := fileTransportAck{
@@ -681,7 +686,7 @@ func (f *IncomingMessage) readCrypt(p []byte) (int, error) {
 		f.endTransit()
 
 		if n == 0 && len(p) > 0 {
-			return 0, io.EOF
+			return 0, ended
 		}
 	}
 

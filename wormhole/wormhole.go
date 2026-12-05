@@ -137,7 +137,10 @@ func openAndUnmarshal(v interface{}, mb rendezvous.MailboxEvent, sharedKey []byt
 	return json.Unmarshal(out, v)
 }
 
-func sendEncryptedMessage(ctx context.Context, rc *rendezvous.Client, msg, sharedKey []byte, sideID, phase string) error {
+// sendEncryptedMessage adds msg to the mailbox. last marks a message that
+// tells the other side that the transfer is over, which is sent on a
+// rendezvous session that has failed as well.
+func sendEncryptedMessage(ctx context.Context, rc *rendezvous.Client, msg, sharedKey []byte, sideID, phase string, last bool) error {
 	var sealKey [32]byte
 	nonce := crypto.RandNonce()
 
@@ -148,6 +151,9 @@ func sendEncryptedMessage(ctx context.Context, rc *rendezvous.Client, msg, share
 	nonceAndSealedMsg := append(nonce[:], sealedMsg...)
 	hexNonceAndSealedMsg := hex.EncodeToString(nonceAndSealedMsg)
 
+	if last {
+		return rc.AddLastMessage(ctx, phase, hexNonceAndSealedMsg)
+	}
 	return rc.AddMessage(ctx, phase, hexNonceAndSealedMsg)
 }
 
@@ -310,6 +316,10 @@ type msgCollector struct {
 	done    chan error
 }
 
+// errCollectorClosed is what waitFor returns once the collector has been
+// closed by its owner, who has finished with it: nothing has gone wrong.
+var errCollectorClosed = errors.New("msgCollector closed")
+
 func newMsgCollector(sharedKey []byte) *msgCollector {
 	return &msgCollector{
 		sharedKey: sharedKey,
@@ -357,7 +367,7 @@ func (c *msgCollector) waitFor(msg collectable) error {
 		if err != nil {
 			return err
 		}
-		return errors.New("msgCollector closed")
+		return errCollectorClosed
 	case c.subscribe <- &sub:
 	}
 
@@ -445,7 +455,7 @@ func (c *msgCollector) collect(ctx context.Context, ch <-chan rendezvous.Mailbox
 			// goroutine stays for the life of the process.
 			for t, waiter := range waiters {
 				waiter.result <- collectResult{
-					err: errors.New("msgCollector closed"),
+					err: errCollectorClosed,
 				}
 				delete(waiters, t)
 			}
@@ -614,7 +624,7 @@ func (cc *clientProtocol) WriteVersion(ctx context.Context) error {
 		return err
 	}
 
-	err = sendEncryptedMessage(ctx, cc.rc, jsonOut, cc.sharedKey, cc.sideID, phase)
+	err = sendEncryptedMessage(ctx, cc.rc, jsonOut, cc.sharedKey, cc.sideID, phase, false)
 	if !rendezvous.NotSent(err) {
 		// It went out, even if we were cancelled before the server
 		// confirmed it.
@@ -641,7 +651,10 @@ func (cc *clientProtocol) WriteAppData(ctx context.Context, v *genericMessage) e
 	phase := strconv.Itoa(cc.phaseCounter)
 	cc.phaseCounter++
 
-	err = sendEncryptedMessage(ctx, cc.rc, jsonOut, cc.sharedKey, cc.sideID, phase)
+	// An error is the last thing the other side is told. It is sent even
+	// when the rendezvous session has failed, which nothing else is: the
+	// transfer does not go on from there.
+	err = sendEncryptedMessage(ctx, cc.rc, jsonOut, cc.sharedKey, cc.sideID, phase, v.Error != nil)
 	if rendezvous.NotSent(err) {
 		// A message that was never sent must not use up a phase: the
 		// other side takes messages in order, and would wait for the
