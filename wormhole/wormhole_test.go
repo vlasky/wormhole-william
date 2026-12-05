@@ -913,6 +913,7 @@ type testRelayServer struct {
 	wg      sync.WaitGroup
 	mu      sync.Mutex
 	streams map[string]net.Conn
+	closing bool
 }
 
 func newTestRelayServer() *testRelayServer {
@@ -930,28 +931,36 @@ func newTestRelayServer() *testRelayServer {
 		streams: make(map[string]net.Conn),
 	}
 
-	// run is counted too: the connections it adds to the count are then
-	// never added while close may already be waiting for the count to
-	// reach zero, which the race detector reports.
-	rs.wg.Add(1)
 	go rs.run()
 	return rs
 }
 
 func (ts *testRelayServer) close() {
 	ts.l.Close()
+	// No connection is added to the count once this is set, so that none
+	// is added while the count is being waited on, which the race
+	// detector reports.
+	ts.mu.Lock()
+	ts.closing = true
+	ts.mu.Unlock()
 	ts.wg.Wait()
 }
 
 func (ts *testRelayServer) run() {
-	defer ts.wg.Done()
 	for {
 		conn, err := ts.l.Accept()
 		if err != nil {
 			return
 		}
 
+		ts.mu.Lock()
+		if ts.closing {
+			ts.mu.Unlock()
+			conn.Close()
+			continue
+		}
 		ts.wg.Add(1)
+		ts.mu.Unlock()
 		go ts.handleConn(conn)
 	}
 }
