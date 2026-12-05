@@ -99,7 +99,23 @@ func (w *awaitedCmd) wakeUp() {
 // A Client that has been connected must be closed with Close, also after
 // one of its methods or its MsgChan has reported an error: the connection
 // and the goroutine reading it are otherwise kept for as long as the
-// context given to Connect lasts.
+// context given to Connect lasts, which may be for ever. That includes a
+// server that has sent something that cannot be decoded: it is still read
+// until Close.
+//
+// An "error" message from the server fails the session, at whatever point
+// it comes and whatever it is about, as it does in the reference client;
+// none is passed over as harmless. The one exception is the refusal of a
+// command that is answered with a reply (those behind CreateMailbox,
+// AttachMailbox, ListNameplates and Close), which is returned by that call
+// alone. So the session fails when the server refuses the bind, the opening
+// of the mailbox or a message added to it, when its error quotes no command,
+// and when it quotes only the id of a command that is no longer among the
+// last few sent. Something that cannot be decoded fails the session too.
+// Every call then returns the reason, and no further command is sent but
+// AddLastMessage, the release of the nameplate and the close: see MsgChan
+// for what a listener is given, and for the limit on the other side's
+// messages, beyond which the session fails as well.
 type Client struct {
 	url       string
 	appID     string
@@ -646,9 +662,9 @@ func (c *Client) AddLastMessage(ctx context.Context, phase, body string) error {
 // MsgChan returns a channel of Mailbox message events.
 // Each message from the other side will be published to this channel.
 //
-// When the server reports an error that fails the session, or sends
-// something that cannot be decoded, the channel carries one event with that
-// Error, after the messages that came before it. Every call on the Client
+// When the server reports an error that fails the session, see Client, or
+// sends something that cannot be decoded, the channel carries one event with
+// that Error, after the messages that came before it. Every call on the Client
 // returns that error from then on. The connection is kept until Close, and
 // messages that the server still delivers follow the error event. When the
 // connection is lost the channel carries an event with the reason, unless
