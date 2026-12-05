@@ -27,18 +27,16 @@ import (
 // Two clients can only communicate if they have the same AppID.
 func NewClient(url, sideID, appID string, opts ...ClientOption) *Client {
 	c := &Client{
-		url:         url,
-		sideID:      sideID,
-		appID:       appID,
-		pendingMsgs: make([]pendingMsg, 0, 2),
+		url:    url,
+		sideID: sideID,
+		appID:  appID,
 
 		mailboxMsgs:           make([]MailboxEvent, 0),
 		pendingMailboxWaiters: make(map[uint32]chan int),
 
-		pendingMsgWaiters: make(map[uint32]chan uint32),
-		awaited:           make(map[string]bool),
-		done:              make(chan struct{}),
-		sendCmd:           make(chan struct{}, 1),
+		awaited: make(map[string]*awaitedCmd),
+		done:    make(chan struct{}),
+		sendCmd: make(chan struct{}, 1),
 	}
 
 	for _, opt := range opts {
@@ -48,13 +46,46 @@ func NewClient(url, sideID, appID string, opts ...ClientOption) *Client {
 	return c
 }
 
-type pendingMsg struct {
-	// id will be monotonically increasing for each received
-	// message so waiters can know if they have seen all the
-	// pending messages or not
-	id      uint32
-	msgType string
-	raw     []byte
+// recentCmd is one of the last few commands sent.
+type recentCmd struct {
+	id string
+	// replyType is the type of the command's reply, or empty for a
+	// command that is only acked.
+	replyType string
+}
+
+// awaitedCmd is a command whose caller is waiting for the server's answer,
+// with what has come for it so far. The welcome that Connect waits for is
+// kept the same way, under the empty id. All of it is guarded by
+// pendingMsgMu, except wake.
+type awaitedCmd struct {
+	id string
+	// replyType is the type of the message the server answers with after
+	// the ack, or empty for a command that is only acked.
+	replyType string
+	// goodbye marks the close command, which is waited on even after the
+	// session has failed.
+	goodbye bool
+
+	acked   bool
+	replied bool
+	reply   []byte
+	// refusal is the server's "error" message quoting this command.
+	refusal *serverError
+	// wrongAck is the id of an ack that came while this command was
+	// waiting for its own and that names no command of ours.
+	wrongAck string
+
+	// wake is sent to, without blocking, whenever something above changes
+	// or the session fails or ends. Its one waiter then looks again.
+	wake chan struct{}
+}
+
+func (w *awaitedCmd) wakeUp() {
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
 }
 
 type Client struct {
@@ -63,6 +94,8 @@ type Client struct {
 	sideID    string
 	mailboxID string
 
+	// nameplate is the claimed nameplate that has yet to be released,
+	// under pendingMsgMu.
 	nameplate string
 
 	agentString  string
@@ -70,20 +103,28 @@ type Client struct {
 
 	wsClient *websocket.Conn
 
+	// mailboxMsgs holds, under pendingMsgMu, every message from the other
+	// side, in the order they came. All of it is kept, because each call
+	// to MsgChan replays it from the start; mailboxBytes is its size,
+	// which is limited to maxMailboxBytes.
 	mailboxMsgs           []MailboxEvent
+	mailboxBytes          int
 	pendingMailboxWaiters map[uint32]chan int
 
-	pendingMsgIDCntr     uint32
 	pendingMsgWaiterCntr uint32
 
 	// sendCmd is held from sending a command until its ack has arrived.
 	// It is a channel and not a mutex so that waiting for it can be given
 	// up: a command whose ack never comes must not hold up Close for ever.
 	sendCmd chan struct{}
-	// recentIDs holds the ids of the last few commands, and cmdSeq counts
-	// them. Both are used only by the holder of sendCmd.
-	recentIDs []string
-	cmdSeq    uint64
+	// recent holds, under pendingMsgMu, the last few commands. The server
+	// may repeat what it said about them: their ids are not used again
+	// meanwhile, and a second ack or refusal for one of them is known for
+	// what it is.
+	recent []recentCmd
+	// cmdSeq counts the commands. It is used only by the holder of
+	// sendCmd.
+	cmdSeq uint64
 	// replyLocks holds, under pendingMsgMu, a lock for each kind of
 	// reply; see request.
 	replyLocks map[string]chan struct{}
@@ -92,29 +133,41 @@ type Client struct {
 	// the mailbox listener's nameplate release for one, may be sending.
 	wsMu sync.Mutex
 
-	pendingMsgMu      sync.Mutex
-	pendingMsgs       []pendingMsg
-	pendingMsgWaiters map[uint32]chan uint32
+	// pendingMsgMu guards what the reader and the callers share. Nothing
+	// that can wait is done while it is held, and no code from outside
+	// this file is called: not the caller's context, nor the random
+	// source.
+	pendingMsgMu sync.Mutex
+
+	// awaited holds, under pendingMsgMu, every command whose caller is
+	// still waiting for its ack or its reply, by id. There is at most one
+	// for each kind of reply, one more waiting for its ack, and the
+	// welcome. A message from the server is kept only by being stored in
+	// the entry it answers; one that answers nothing here is dropped.
+	awaited map[string]*awaitedCmd
 
 	// abandoned lists, under pendingMsgMu and oldest first, the commands
-	// whose caller stopped waiting because its context ended, and what
-	// the server still owes each. Those messages are dropped when they
-	// come, and not taken for the answer to a later command.
+	// whose caller stopped waiting before the server had said everything
+	// about them, and what it still owes each. Those messages are dropped
+	// when they come, and not taken for the answer to a later command.
 	abandoned []*abandonedCmd
 	// inFlightID and inFlightSeq name, under pendingMsgMu, the command
 	// most recently written to the server.
 	inFlightID  string
 	inFlightSeq uint64
-	// awaited holds, under pendingMsgMu, the id of every command whose
-	// caller is still waiting for its ack or its reply, and whether a
-	// refusal of it is in pendingMsgs. There is at most one such command
-	// for each kind of reply and one more waiting for its ack. No other
-	// "error" message from the server is kept.
-	awaited map[string]bool
 
-	// readErr is set, under pendingMsgMu, when readMessages stops. From
-	// then on no message can arrive, and waiters are told so instead of
-	// being left to wait.
+	// failErr is set, under pendingMsgMu, when the server reports an error
+	// that ends the session, or sends something that cannot be decoded. It
+	// is set once. From then on every call returns it, but the connection
+	// stays up and is still read, until Close. failAt is how many mailbox
+	// messages had come by then: listeners are told of the failure at
+	// that place in the stream.
+	failErr error
+	failAt  int
+
+	// readErr is set, under pendingMsgMu, when readMessages stops. It is
+	// set once. From then on no message can arrive, and waiters are told
+	// so instead of being left to wait.
 	readErr error
 	// closing is set, under pendingMsgMu, when Close ends the connection:
 	// the reader stopping is then expected and is not reported as an error.
@@ -168,8 +221,14 @@ func (c clientState) String() string {
 // server.
 const maxMessageSize = 16 << 20
 
+// maxMailboxBytes is how much the other side's messages may come to in all.
+// They are all kept, see mailboxMsgs, so without a limit a server could
+// have the client hold any amount. A transfer needs a handful of messages
+// of which one, a text message, can be large.
+var maxMailboxBytes = 4 * maxMessageSize
+
 // stopWaiters records that no further message will be read and wakes
-// everything that is waiting for one.
+// everything that is waiting for one. Only the first call has any effect.
 func (c *Client) stopWaiters(err error) {
 	c.pendingMsgMu.Lock()
 	defer c.pendingMsgMu.Unlock()
@@ -179,13 +238,43 @@ func (c *Client) stopWaiters(err error) {
 	}
 	c.readErr = err
 
-	for id, waiter := range c.pendingMsgWaiters {
-		close(waiter)
-		delete(c.pendingMsgWaiters, id)
+	for _, w := range c.awaited {
+		w.wakeUp()
 	}
 	for id, waiter := range c.pendingMailboxWaiters {
 		close(waiter)
 		delete(c.pendingMailboxWaiters, id)
+	}
+	// The server will say no more about these.
+	c.abandoned = nil
+}
+
+// fail records that the session has failed and tells everything that is
+// waiting on it. The connection is left alone: see failErr.
+func (c *Client) fail(err error) {
+	c.pendingMsgMu.Lock()
+	defer c.pendingMsgMu.Unlock()
+	c.failLocked(err)
+}
+
+// failLocked is fail for a caller that holds pendingMsgMu. Only the first
+// failure counts.
+func (c *Client) failLocked(err error) {
+	if c.failErr != nil || c.readErr != nil {
+		return
+	}
+	c.failErr = err
+	c.failAt = len(c.mailboxMsgs)
+	atomic.StoreInt32((*int32)(&c.clientState), int32(stateError))
+
+	for _, w := range c.awaited {
+		w.wakeUp()
+	}
+	for _, waiter := range c.pendingMailboxWaiters {
+		select {
+		case waiter <- c.failAt:
+		default:
+		}
 	}
 }
 
@@ -195,6 +284,13 @@ func (c *Client) readError() (err error, closing bool) {
 	c.pendingMsgMu.Lock()
 	defer c.pendingMsgMu.Unlock()
 	return c.readErr, c.closing
+}
+
+// failure returns the error that failed the session, if it has failed.
+func (c *Client) failure() error {
+	c.pendingMsgMu.Lock()
+	defer c.pendingMsgMu.Unlock()
+	return c.failErr
 }
 
 func (c *Client) closeWithError(err error) {
@@ -230,7 +326,8 @@ type ConnectInfo struct {
 func (c *Client) Connect(ctx context.Context) (*ConnectInfo, error) {
 	swapped := atomic.CompareAndSwapInt32((*int32)(&c.clientState), int32(statePending), int32(stateOpen))
 	if !swapped {
-		return nil, fmt.Errorf("current client state %s != pending, cannot connect", c.clientState)
+		state := clientState(atomic.LoadInt32((*int32)(&c.clientState)))
+		return nil, fmt.Errorf("current client state %s != pending, cannot connect", state)
 	}
 
 	var err error
@@ -252,12 +349,23 @@ func (c *Client) Connect(ctx context.Context) (*ConnectInfo, error) {
 	c.wsClient = ws
 	c.wsMu.Unlock()
 
+	// The welcome is waited for like the reply to a command that has
+	// been acked. It is registered before the reader starts, so that it
+	// cannot come first and be dropped.
+	welcomed := &awaitedCmd{replyType: "welcome", acked: true, wake: make(chan struct{}, 1)}
+	c.pendingMsgMu.Lock()
+	c.awaited[welcomed.id] = welcomed
+	c.pendingMsgMu.Unlock()
+
 	go c.readMessages(ctx, ws, cancelGrace)
 
 	// A connection that did not get as far as being bound is of no use,
 	// and nothing else would close it.
 	var welcome msgs.Welcome
-	err = c.readMsg(ctx, &welcome, "")
+	err = c.await(ctx, welcomed, &welcome)
+	c.pendingMsgMu.Lock()
+	delete(c.awaited, welcomed.id)
+	c.pendingMsgMu.Unlock()
 	if err != nil {
 		c.closeWithError(err)
 		c.dropConn(ws)
@@ -285,25 +393,8 @@ func (c *Client) Connect(ctx context.Context) (*ConnectInfo, error) {
 	return &info, nil
 }
 
-func (c *Client) searchPendingMsgs(ctx context.Context, msgType string) *pendingMsg {
-	c.pendingMsgMu.Lock()
-	defer c.pendingMsgMu.Unlock()
-
-	for i, pending := range c.pendingMsgs {
-		if pending.msgType == msgType {
-			copyMsg := pending
-			orig := c.pendingMsgs
-			c.pendingMsgs = c.pendingMsgs[:i]
-			c.pendingMsgs = append(c.pendingMsgs, orig[i+1:]...)
-
-			return &copyMsg
-		}
-	}
-
-	return nil
-}
-
-// serverError is the server's refusal of a request.
+// serverError is an error reported by the server: its refusal of a request,
+// or the error that failed the session.
 type serverError struct {
 	msg string
 }
@@ -315,102 +406,64 @@ func (e *serverError) Error() string {
 	return "rendezvous server error: " + e.msg
 }
 
-// takeErrorFor removes and returns the server's "error" message about the
-// request with the given id, if one has arrived.
-func (c *Client) takeErrorFor(origID string) *msgs.Error {
-	c.pendingMsgMu.Lock()
-	defer c.pendingMsgMu.Unlock()
-
-	for i, pending := range c.pendingMsgs {
-		if pending.msgType != "error" {
-			continue
-		}
-		var serverErr msgs.Error
-		if err := json.Unmarshal(pending.raw, &serverErr); err != nil {
-			continue
-		}
-		orig, _ := serverErr.Orig.(map[string]interface{})
-		if id, _ := orig["id"].(string); id != origID {
-			continue
-		}
-		c.pendingMsgs = append(c.pendingMsgs[:i:i], c.pendingMsgs[i+1:]...)
-		return &serverErr
-	}
-
-	return nil
-}
-
-func (c *Client) registerWaiter() (uint32, <-chan uint32) {
-	nextID := atomic.AddUint32(&c.pendingMsgWaiterCntr, 1)
-	ch := make(chan uint32, 1)
-
-	c.pendingMsgMu.Lock()
-	defer c.pendingMsgMu.Unlock()
-	if c.readErr != nil {
-		close(ch)
-		return nextID, ch
-	}
-	c.pendingMsgWaiters[nextID] = ch
-	if len(c.pendingMsgs) > 0 {
-		ch <- c.pendingMsgs[len(c.pendingMsgs)-1].id
-	}
-
-	return nextID, ch
-}
-
-func (c *Client) deregisterWaiter(id uint32) {
-	c.pendingMsgMu.Lock()
-	defer c.pendingMsgMu.Unlock()
-	delete(c.pendingMsgWaiters, id)
-}
-
-// readMsg waits for a message of m's type from the server.
+// await waits for the ack of w's command or, when reply is not nil, for its
+// reply, which is stored there.
 //
-// origID is the id of the request that m answers, if there is one. The
-// server answers a request it will not carry out with an "error" message
-// that quotes the request, and that then ends the wait. An error quoting
-// some other request is left alone: it is not the answer to this one.
-func (c *Client) readMsg(ctx context.Context, m interface{}, origID string) error {
-	expectMsgType := msgType(m)
-
-	waiterID, ch := c.registerWaiter()
-	defer c.deregisterWaiter(waiterID)
-
+// It ends, in this order of preference, when what it waits for has come;
+// when the server has refused the command, or acked one that was never
+// sent; when the session has failed, unless w is the goodbye; when the reader has stopped, since nothing more
+// can come; or when ctx is done. So an answer that arrived is returned even
+// if the session failed or the connection was lost straight after it: the
+// loss is reported by the next call.
+func (c *Client) await(ctx context.Context, w *awaitedCmd, reply interface{}) error {
 	for {
-		var stopped bool
-		select {
-		case _, ok := <-ch:
-			stopped = !ok
-		case <-ctx.Done():
-			return ctx.Err()
+		var (
+			raw     []byte
+			arrived bool
+			err     error
+			stopped bool
+		)
+		c.pendingMsgMu.Lock()
+		switch {
+		case reply == nil && w.acked:
+			arrived = true
+		case reply != nil && w.replied:
+			arrived, raw = true, w.reply
+		case w.refusal != nil:
+			err = w.refusal
+		case w.wrongAck != "":
+			err = fmt.Errorf("got ack for different message: got %s, sent %s", w.wrongAck, w.id)
+		case c.failErr != nil && !w.goodbye:
+			err = c.failErr
+		case c.readErr != nil:
+			err, stopped = c.readErr, true
 		}
+		c.pendingMsgMu.Unlock()
 
-		msg := c.searchPendingMsgs(ctx, expectMsgType)
-		if msg == nil && origID != "" {
-			// For example a nameplate that is already in use by two
-			// sides: the "claimed" being waited for never comes. Without
-			// this the request waited for ever.
-			if serverErr := c.takeErrorFor(origID); serverErr != nil {
-				return &serverError{serverErr.Error}
+		if arrived {
+			if reply == nil {
+				return nil
+			}
+			if err := json.Unmarshal(raw, reply); err != nil {
+				return fmt.Errorf("JSON unmarshal: %s", err)
+			}
+			return nil
+		}
+		if stopped {
+			// However the connection ended, a caller that had already
+			// given up is told that.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
 			}
 		}
-		if msg == nil && stopped {
-			// nothing more will be read
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			err, _ := c.readError()
+		if err != nil {
 			return err
 		}
-		if msg != nil {
 
-			err := json.Unmarshal(msg.raw, m)
-			if err != nil {
-				wrappedErr := fmt.Errorf("JSON unmarshal: %s", err)
-				return wrappedErr
-			}
-
-			return nil
+		select {
+		case <-w.wake:
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
 }
@@ -433,6 +486,24 @@ func msgType(msg interface{}) string {
 	return ""
 }
 
+// setNameplate records the nameplate to release once the other side has
+// been heard from.
+func (c *Client) setNameplate(nameplate string) {
+	c.pendingMsgMu.Lock()
+	c.nameplate = nameplate
+	c.pendingMsgMu.Unlock()
+}
+
+// takeNameplate returns the nameplate that is to be released, to the one
+// caller that is then to release it, and the empty string to any other.
+func (c *Client) takeNameplate() string {
+	c.pendingMsgMu.Lock()
+	defer c.pendingMsgMu.Unlock()
+	nameplate := c.nameplate
+	c.nameplate = ""
+	return nameplate
+}
+
 // CreateMailbox allocates a nameplate, claims it, and then opens
 // the associated mailbox. It returns the nameplate id string.
 func (c *Client) CreateMailbox(ctx context.Context) (string, error) {
@@ -447,7 +518,7 @@ func (c *Client) CreateMailbox(ctx context.Context) (string, error) {
 		c.closeWithError(err)
 		return "", err
 	}
-	c.nameplate = nameplateResp.Nameplate
+	c.setNameplate(nameplateResp.Nameplate)
 
 	err = c.openMailbox(ctx, claimed.Mailbox)
 	if err != nil {
@@ -466,7 +537,7 @@ func (c *Client) AttachMailbox(ctx context.Context, nameplate string) error {
 		c.closeWithError(err)
 		return err
 	}
-	c.nameplate = nameplate
+	c.setNameplate(nameplate)
 
 	err = c.openMailbox(ctx, claimed.Mailbox)
 	if err != nil {
@@ -485,7 +556,7 @@ func (c *Client) ListNameplates(ctx context.Context) ([]string, error) {
 		listReq        msgs.List
 	)
 
-	err := c.request(ctx, &listReq, &nameplatesResp)
+	err := c.request(ctx, &listReq, &nameplatesResp, false)
 	if err != nil {
 		return nil, err
 	}
@@ -500,20 +571,47 @@ func (c *Client) ListNameplates(ctx context.Context) ([]string, error) {
 
 // AddMessage adds a message to the opened mailbox. This must be called after
 // either CreateMailbox or AttachMailbox.
+//
+// Once the session has failed, see MsgChan, the message is not sent and the
+// failure is returned.
 func (c *Client) AddMessage(ctx context.Context, phase, body string) error {
 	addReq := msgs.Add{
 		Phase: phase,
 		Body:  body,
 	}
 
-	_, err := c.sendAndWait(ctx, &addReq)
-	return err
+	return c.request(ctx, &addReq, nil, false)
+}
+
+// AddLastMessage adds a message to the opened mailbox like AddMessage, and
+// does so on a session that has failed as well. It is for telling the other
+// side that the transfer is over. On a failed session the message is
+// written to the server and the failure is then returned at once, without
+// waiting for the server to confirm the message.
+func (c *Client) AddLastMessage(ctx context.Context, phase, body string) error {
+	addReq := msgs.Add{
+		Phase: phase,
+		Body:  body,
+	}
+
+	return c.request(ctx, &addReq, nil, true)
 }
 
 // MsgChan returns a channel of Mailbox message events.
 // Each message from the other side will be published to this channel.
+//
+// When the server reports an error that fails the session, or sends
+// something that cannot be decoded, the channel carries one event with that
+// Error, after the messages that came before it. Every call on the Client
+// returns that error from then on. The connection is kept until Close, and
+// messages that the server still delivers follow the error event. When the
+// connection is lost the channel carries an event with the reason, unless
+// one has been sent already, and is closed. It is closed without an error
+// when its context ends or Close is called.
 func (c *Client) MsgChan(ctx context.Context) <-chan MailboxEvent {
-	resultChan := make(chan MailboxEvent)
+	// Room for one event, so that a listener let go by Close can leave an
+	// error behind for a consumer that is not receiving just then.
+	resultChan := make(chan MailboxEvent, 1)
 	go c.recvMailboxMsgs(ctx, resultChan)
 	return resultChan
 }
@@ -521,79 +619,109 @@ func (c *Client) MsgChan(ctx context.Context) <-chan MailboxEvent {
 func (c *Client) recvMailboxMsgs(ctx context.Context, outCh chan MailboxEvent) {
 	id, notified := c.registerMailboxWaiter()
 	defer c.deregisterMailboxWaiter(id)
+	defer close(outCh)
 
-	nextOffset := 0
-	var nextMsg *MailboxEvent
+	var (
+		next        int
+		errorSent   bool
+		readStopped bool
+	)
 
-OUTER:
-	for {
-
-		// loop over all pending messages we haven't sent
-		// to outCh yet
-		for {
-			c.pendingMsgMu.Lock()
-			if len(c.mailboxMsgs)-1 >= nextOffset {
-				nextMsg = &c.mailboxMsgs[nextOffset]
-			}
-			c.pendingMsgMu.Unlock()
-
-			if nextMsg == nil {
-				break
-			}
-
-			nextOffset++
-
-			if nextMsg.Side != c.sideID {
-				// Only send messages from the other side
-				select {
-				case outCh <- *nextMsg:
-				case <-ctx.Done():
-					// nobody is taking it, and nobody will
-					break OUTER
-				case <-c.done:
-					// Close has been called and nobody took the
-					// message: there is nobody left to take it.
-					break OUTER
-				}
-
-				if c.nameplate != "" {
-					// release the nameplate when we get a response from the other side
-					c.releaseNameplate(ctx, c.nameplate)
-					c.nameplate = ""
-				}
-
-			}
-			nextMsg = nil
-		}
-
-		// wait for any new mailbox messages
-		var ok bool
+	// send delivers an event, and reports false if the context ended or
+	// Close finished first: nobody is taking it, and nobody will.
+	send := func(ev MailboxEvent) bool {
 		select {
-		case _, ok = <-notified:
+		case outCh <- ev:
+			return true
 		case <-ctx.Done():
-			// The connection may outlive the context for a moment;
-			// the listener is told now, by the channel closing.
-			break OUTER
-		}
-		if !ok {
-			// The connection is gone. Unless that is because Close was
-			// called, say so, rather than leave the listener waiting
-			// for a message that cannot arrive.
-			if err, closing := c.readError(); !closing {
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					err = ctxErr
-				}
-				select {
-				case outCh <- MailboxEvent{Error: err}:
-				case <-ctx.Done():
-				case <-c.done:
-				}
+			return false
+		case <-c.done:
+			if !errorSent {
+				c.leaveError(outCh)
 			}
-			break OUTER
+			return false
 		}
 	}
 
-	close(outCh)
+	for {
+		// the next event that has not been sent to outCh yet
+		var ev *MailboxEvent
+		c.pendingMsgMu.Lock()
+		if c.failErr != nil && !errorSent && next >= c.failAt {
+			ev = &MailboxEvent{Error: c.failErr}
+		} else if next < len(c.mailboxMsgs) {
+			msg := c.mailboxMsgs[next]
+			ev = &msg
+		}
+		c.pendingMsgMu.Unlock()
+
+		if ev != nil {
+			if !send(*ev) {
+				return
+			}
+			if ev.Error != nil {
+				errorSent = true
+				continue
+			}
+			next++
+			// release the nameplate when we get a response from the
+			// other side
+			if nameplate := c.takeNameplate(); nameplate != "" {
+				c.releaseNameplate(ctx, nameplate)
+			}
+			continue
+		}
+
+		if readStopped {
+			// The connection is gone. Unless that is because Close was
+			// called, or the listener has had an error already, say so,
+			// rather than leave it waiting for a message that cannot
+			// arrive.
+			if err, closing := c.readError(); !closing && !errorSent {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					err = ctxErr
+				}
+				send(MailboxEvent{Error: err})
+			}
+			return
+		}
+
+		// wait for something new
+		select {
+		case _, ok := <-notified:
+			// When it is closed, what came before that is still sent.
+			readStopped = !ok
+		case <-ctx.Done():
+			// The connection may outlive the context for a moment;
+			// the listener is told now, by the channel closing.
+			return
+		}
+	}
+}
+
+// leaveError is called by a mailbox listener that Close has let go before
+// it could tell its consumer of the error that failed the session or lost
+// the connection. It leaves the error in the channel, in place of a message
+// that was waiting there and that nobody had taken. It does not wait.
+func (c *Client) leaveError(outCh chan MailboxEvent) {
+	c.pendingMsgMu.Lock()
+	err := c.failErr
+	if err == nil && !c.closing {
+		err = c.readErr
+	}
+	c.pendingMsgMu.Unlock()
+	if err == nil {
+		return
+	}
+
+	select {
+	case <-outCh:
+	default:
+	}
+	select {
+	case outCh <- MailboxEvent{Error: err}:
+	default:
+	}
 }
 
 func (c *Client) registerMailboxWaiter() (uint32, <-chan int) {
@@ -627,7 +755,12 @@ const (
 )
 
 // Close sends mood to server and then tears down the connection.
-func (c *Client) Close(ctx context.Context, mood Mood) (closeErr error) {
+//
+// It does so on a session that has failed as well: the server is told, and
+// is waited for as usual. Close then returns the error that failed the
+// session, whenever in the session that came, and otherwise what went wrong
+// with the goodbye itself.
+func (c *Client) Close(ctx context.Context, mood Mood) error {
 	if mood == "" {
 		mood = Happy
 	}
@@ -643,40 +776,39 @@ func (c *Client) Close(ctx context.Context, mood Mood) (closeErr error) {
 	if c.readErr == nil {
 		c.closing = true
 	}
+	mailboxID := c.mailboxID
 	c.pendingMsgMu.Unlock()
-
-	defer func() {
-		c.wsMu.Lock()
-		ws := c.wsClient
-		c.wsClient = nil
-		c.wsMu.Unlock()
-		if ws != nil {
-			if closeErr != nil {
-				// The server is not answering; the closing handshake
-				// would wait on it for several seconds more.
-				ws.CloseNow()
-			} else {
-				ws.Close(websocket.StatusNormalClosure, "")
-			}
-		}
-		c.doneOnce.Do(func() { close(c.done) })
-	}()
 
 	ctx, cancel := context.WithTimeout(ctx, closeTimeout)
 	defer cancel()
 
 	var closedResp msgs.ClosedResp
 
-	c.pendingMsgMu.Lock()
-	mailboxID := c.mailboxID
-	c.pendingMsgMu.Unlock()
-
 	closeReq := msgs.Close{
 		Mood:    string(mood),
 		Mailbox: mailboxID,
 	}
 
-	err := c.request(ctx, &closeReq, &closedResp)
+	err := c.request(ctx, &closeReq, &closedResp, true)
+
+	c.wsMu.Lock()
+	ws := c.wsClient
+	c.wsClient = nil
+	c.wsMu.Unlock()
+	if ws != nil {
+		if err != nil {
+			// The server is not answering; the closing handshake
+			// would wait on it for several seconds more.
+			ws.CloseNow()
+		} else {
+			ws.Close(websocket.StatusNormalClosure, "")
+		}
+	}
+	c.doneOnce.Do(func() { close(c.done) })
+
+	if failed := c.failure(); failed != nil {
+		return failed
+	}
 	return err
 }
 
@@ -702,7 +834,7 @@ func (c *Client) conn() *websocket.Conn {
 // sendAndWait sends a command that the server answers with an ack alone,
 // and waits for the ack.
 func (c *Client) sendAndWait(ctx context.Context, msg interface{}) (*msgs.Ack, error) {
-	err := c.request(ctx, msg, nil)
+	err := c.request(ctx, msg, nil, false)
 	return nil, err
 }
 
@@ -710,8 +842,10 @@ func (c *Client) sendAndWait(ctx context.Context, msg interface{}) (*msgs.Ack, e
 // waiting, with what the server has yet to send for it.
 type abandonedCmd struct {
 	// seq is the command's place in the order the commands were sent.
-	seq       uint64
-	id        string
+	seq uint64
+	id  string
+	// replyType is the type of the command's reply, if it has one,
+	// whether or not the reply is still owed.
 	replyType string
 	ackOwed   bool
 	replyOwed bool
@@ -719,7 +853,13 @@ type abandonedCmd struct {
 
 // request sends a command to the rendezvous server and waits for its ack
 // and then, if reply is not nil, for the reply, which is stored there.
-func (c *Client) request(ctx context.Context, msg, reply interface{}) error {
+//
+// goodbye marks the commands that are still written to the server once the
+// session has failed: the message that tells the other side, the release of
+// the nameplate, and the close. Of these only the close is then waited on;
+// the caller of the others is given the failure as soon as the command has
+// gone out. Any other command is then not written.
+func (c *Client) request(ctx context.Context, msg, reply interface{}, goodbye bool) error {
 	replyType := ""
 	if reply != nil {
 		replyType = msgType(reply)
@@ -738,17 +878,13 @@ func (c *Client) request(ctx context.Context, msg, reply interface{}) error {
 		defer func() { <-kind }()
 	}
 
-	id, seq, err := c.sendCommand(ctx, msg, replyType)
-	if err != nil || reply == nil {
+	w, seq, err := c.sendCommand(ctx, msg, replyType, goodbye)
+	if err != nil || w == nil {
 		return err
 	}
 
-	err = c.readMsg(ctx, reply, id)
-	if err != nil && gaveUp(ctx, err) {
-		c.abandon(&abandonedCmd{seq: seq, id: id, replyType: replyType, replyOwed: true})
-	}
-	// after abandon: see sendCommand
-	c.stopAwaiting(id)
+	err = c.await(ctx, w, reply)
+	c.stopAwaiting(w, seq)
 	return err
 }
 
@@ -768,13 +904,15 @@ func (c *Client) replyLock(replyType string) chan struct{} {
 }
 
 // sendCommand writes a command to the server and waits for its ack. It
-// returns the command's id and its place in the order of commands sent.
-// replyType is what the server will answer with after the ack, if anything.
-func (c *Client) sendCommand(ctx context.Context, msg interface{}, replyType string) (string, uint64, error) {
+// returns the command's place in the order of commands sent and, when the
+// server will answer with a reply of replyType after the ack, the entry
+// under which the caller is to wait for it and then pass to stopAwaiting.
+// For goodbye see request.
+func (c *Client) sendCommand(ctx context.Context, msg interface{}, replyType string, goodbye bool) (*awaitedCmd, uint64, error) {
 	select {
 	case c.sendCmd <- struct{}{}:
 	case <-ctx.Done():
-		return "", 0, &notSentError{ctx.Err()}
+		return nil, 0, &notSentError{ctx.Err()}
 	}
 	releaseSendCmd := true
 	defer func() {
@@ -788,40 +926,56 @@ func (c *Client) sendCommand(ctx context.Context, msg interface{}, replyType str
 		err = c.prepareMsg(msg, id)
 	}
 	if err != nil {
-		return "", 0, &notSentError{err}
+		return nil, 0, &notSentError{err}
 	}
 
 	// A write under a context that is already done can close the
 	// connection, which may still be wanted for a goodbye.
 	if err := ctx.Err(); err != nil {
-		return "", 0, &notSentError{err}
+		return nil, 0, &notSentError{err}
 	}
 
 	ws := c.conn()
 	if ws == nil {
 		// Close has been called; wsjson.Write would dereference nil
-		return "", 0, &notSentError{errors.New("rendezvous connection is closed")}
+		return nil, 0, &notSentError{errors.New("rendezvous connection is closed")}
 	}
 
+	cmdType := msgType(msg)
 	c.cmdSeq++
 	seq := c.cmdSeq
+
+	// Whether the command goes out, and whether it is waited on, is
+	// settled in one look at the state of the session.
+	var w *awaitedCmd
 	c.pendingMsgMu.Lock()
-	c.inFlightID, c.inFlightSeq = id, seq
-	c.awaited[id] = false
-	c.pendingMsgMu.Unlock()
-	// A command with a reply is waited on until request has that too.
-	// This runs after any abandon below, which is what a refusal that
-	// comes later is then matched against.
-	awaitReply := false
-	defer func() {
-		if !awaitReply {
-			c.stopAwaiting(id)
+	failed, stopped := c.failErr, c.readErr
+	send := stopped == nil && (failed == nil || goodbye)
+	if send {
+		c.inFlightID, c.inFlightSeq = id, seq
+		c.recent = append(c.recent, recentCmd{id: id, replyType: replyType})
+		if len(c.recent) > 8 {
+			c.recent = c.recent[1:]
 		}
-	}()
-	earlier := append([]string(nil), c.recentIDs...)
-	c.recentIDs = append(c.recentIDs, id)
-	if len(c.recentIDs) > 8 {
-		c.recentIDs = c.recentIDs[1:]
+		if failed == nil || cmdType == "close" {
+			w = &awaitedCmd{
+				id:        id,
+				replyType: replyType,
+				goodbye:   cmdType == "close",
+				wake:      make(chan struct{}, 1),
+			}
+			c.awaited[id] = w
+		}
+	}
+	c.pendingMsgMu.Unlock()
+	if !send {
+		// The session has failed, or the connection is gone: the
+		// caller is told why, and not handed whatever a write to a
+		// dead connection has to say.
+		if failed != nil {
+			return nil, 0, &notSentError{failed}
+		}
+		return nil, 0, &notSentError{stopped}
 	}
 
 	// The write does not run under ctx. The websocket library closes the
@@ -840,13 +994,22 @@ func (c *Client) sendCommand(ctx context.Context, msg interface{}, replyType str
 	case err = <-written:
 		stopWrite()
 		if err != nil {
-			return "", 0, err
+			// The command may have gone out all the same: the library
+			// reports a connection that closed during the write even
+			// when the write was complete, and the answers may be
+			// here already. So this is not the caller's result. The
+			// connection cannot be written to again; closing it makes
+			// sure the reader stops, which ends the wait below with
+			// the reason the reader recorded.
+			ws.CloseNow()
 		}
 	case <-ctx.Done():
 		// The command is on its way, or will be in a moment: nobody is
 		// waiting for its answers, and the next command has to wait
 		// until this one has gone out.
-		c.abandon(&abandonedCmd{seq: seq, id: id, replyType: replyType, ackOwed: true, replyOwed: replyType != ""})
+		if w != nil {
+			c.stopAwaiting(w, seq)
+		}
 		releaseSendCmd = false
 		limit := time.AfterFunc(writeTimeout, stopWrite)
 		go func() {
@@ -855,46 +1018,20 @@ func (c *Client) sendCommand(ctx context.Context, msg interface{}, replyType str
 			stopWrite()
 			<-c.sendCmd
 		}()
-		return "", 0, ctx.Err()
+		return nil, 0, ctx.Err()
 	}
 
-	var ack msgs.Ack
-	for {
-		ack = msgs.Ack{}
-		err = c.readMsg(ctx, &ack, id)
-		if err != nil {
-			var refused *serverError
-			if gaveUp(ctx, err) {
-				c.abandon(&abandonedCmd{seq: seq, id: id, replyType: replyType, ackOwed: true, replyOwed: replyType != ""})
-			} else if errors.As(err, &refused) {
-				// refused before it was acked; the ack may yet come
-				c.abandon(&abandonedCmd{seq: seq, id: id, ackOwed: true})
-			}
-			return "", 0, err
-		}
-		if ack.ID == id {
-			break
-		}
-		again := false
-		for _, earlierID := range earlier {
-			again = again || (ack.ID != "" && ack.ID == earlierID)
-		}
-		if again {
-			// the ack of a recent command, sent a second time
-			continue
-		}
-		return "", 0, fmt.Errorf("got ack for different message. got %s send: %+v", ack.ID, msg)
+	if w == nil {
+		// said on a session that had failed
+		return nil, 0, failed
 	}
 
-	awaitReply = replyType != ""
-	return id, seq, nil
-}
-
-// gaveUp reports whether err, from readMsg, means that the wait ended
-// because ctx did, with the awaited message not taken.
-func gaveUp(ctx context.Context, err error) bool {
-	ctxErr := ctx.Err()
-	return ctxErr != nil && err == ctxErr
+	err = c.await(ctx, w, nil)
+	if err != nil || replyType == "" {
+		c.stopAwaiting(w, seq)
+		return nil, 0, err
+	}
+	return w, seq, nil
 }
 
 // notSentError marks a command that failed before anything was written to
@@ -918,27 +1055,34 @@ func NotSent(err error) bool {
 // still have something to say about an earlier command, which would have
 // that taken for, or this command's answer dropped as, the other's. Those
 // are the ids of the commands that were given up on and are not yet answered
-// in full, and of the commands still being waited on.
+// in full, of the commands still being waited on, and of the last few
+// commands, whose answers the server may repeat.
 //
 // The ids are two random bytes. The first one tried is random; if it is
 // taken the ones after it are tried in turn, so that the search ends, with
 // an error when every id is taken.
 func (c *Client) freeID() (string, error) {
+	// before the lock is taken: the random source is not ours, and may
+	// take its time
+	first, err := strconv.ParseUint(crypto.RandHex(2), 16, 16)
+	if err != nil {
+		return "", err
+	}
+
 	c.pendingMsgMu.Lock()
 	defer c.pendingMsgMu.Unlock()
 
-	inUse := make(map[string]bool, len(c.abandoned)+len(c.awaited))
+	inUse := make(map[string]bool, len(c.abandoned)+len(c.awaited)+len(c.recent))
 	for _, cmd := range c.abandoned {
 		inUse[cmd.id] = true
 	}
 	for id := range c.awaited {
 		inUse[id] = true
 	}
-
-	first, err := strconv.ParseUint(crypto.RandHex(2), 16, 16)
-	if err != nil {
-		return "", err
+	for _, cmd := range c.recent {
+		inUse[cmd.id] = true
 	}
+
 	for i := uint64(0); i < 1<<16; i++ {
 		id := fmt.Sprintf("%04x", uint16(first+i))
 		if !inUse[id] {
@@ -948,27 +1092,32 @@ func (c *Client) freeID() (string, error) {
 	return "", errors.New("no request id is free: too many commands are unanswered")
 }
 
-// stopAwaiting records that nobody is waiting on the command with the given
-// id any more, and drops a refusal of it that nobody took.
-func (c *Client) stopAwaiting(id string) {
+// stopAwaiting records that nobody is waiting on w's command any more. If
+// the server has not said everything about it, because its caller was
+// cancelled or the session failed first, what is still owed is put down as
+// abandoned, so that it is dropped when it comes. This is one step under
+// the lock: an answer is either in w by now or is owed.
+func (c *Client) stopAwaiting(w *awaitedCmd, seq uint64) {
 	c.pendingMsgMu.Lock()
 	defer c.pendingMsgMu.Unlock()
 
-	refused := c.awaited[id]
-	delete(c.awaited, id)
-	if !refused {
+	delete(c.awaited, w.id)
+	if c.readErr != nil {
+		// Nothing more will be taken from the server, so nothing is
+		// owed.
 		return
 	}
-	kept := c.pendingMsgs[:0:0]
-	for _, pending := range c.pendingMsgs {
-		if pending.msgType == "error" {
-			if _, _, origID := quotedCommand(pending.raw); origID == id {
-				continue
-			}
-		}
-		kept = append(kept, pending)
+	cmd := &abandonedCmd{
+		seq:       seq,
+		id:        w.id,
+		replyType: w.replyType,
+		ackOwed:   !w.acked,
+		// The server sends a refusal in place of the reply.
+		replyOwed: w.replyType != "" && !w.replied && w.refusal == nil,
 	}
-	c.pendingMsgs = kept
+	if cmd.ackOwed || cmd.replyOwed {
+		c.abandoned = append(c.abandoned, cmd)
+	}
 }
 
 // quotedCommand returns the reason of an "error" message from the server,
@@ -996,41 +1145,71 @@ var hasReply = map[string]bool{
 }
 
 // errorArrived is called by the reader for every "error" message, with
-// pendingMsgMu held. It reports whether the message is to be kept for the
-// caller of the command it quotes, or, with fatal, that it ends the session.
-// Otherwise the message is dropped.
+// pendingMsgMu held.
 //
-// The server acks a command before it refuses it. For bind, open and add
-// the ack is all the caller waits for, so their refusal has nobody to go
-// to, and what the caller was told had been done was not. The same goes for
-// an error that does not say which command it is about. Nothing that
-// follows can be relied on: every waiter and every later call is given the
+// The refusal of a command with a reply goes to the caller that is waiting
+// for the reply, once. Which command an error is about is decided by its
+// id and what is on record here for that id, so an error that quotes the id
+// alone is enough. If the caller has given up or has had its answer, or the
+// command is not known and the error says it was one of those with a reply,
+// the error is dropped: it can no longer change what any caller is told.
+//
+// Any other error fails the session. The server acks a command before it
+// refuses it. For bind, open and add the ack is all the caller waits for,
+// so their refusal has nobody to go to, and what the caller was told had
+// been done was not. The same goes for an error that does not say which
+// command it is about. Every waiter and every later call is given the
 // error, as the reference client does with any error from the server. This
-// is so whether or not the caller had given up on the command by then: it
-// does not depend on which of the ack and the caller's cancel came first.
-//
-// The refusal of a command with a reply is kept only while its caller waits,
-// and only once. One for a command that was given up on is dropped, as is
-// one for a command that nobody knows: it can no longer change what any
-// caller is told. So the refusals that are kept are never more than the
-// commands being waited on.
-func (c *Client) errorArrived(raw []byte) (keep bool, fatal error) {
+// is so whether or not the caller had given up on the command by then.
+func (c *Client) errorArrived(raw []byte) {
 	reason, cmdType, id := quotedCommand(raw)
-	if !hasReply[cmdType] || id == "" {
-		return false, &serverError{reason}
+	refusal := &serverError{reason}
+	if id == "" {
+		c.failLocked(refusal)
+		return
 	}
-	if c.dropIfAbandoned("error", raw) {
-		return false, nil
+
+	if w := c.awaited[id]; w != nil {
+		if w.replyType == "" {
+			c.failLocked(refusal)
+		} else if w.refusal == nil && !w.replied {
+			w.refusal = refusal
+			w.wakeUp()
+		}
+		return
 	}
-	if refused, waiting := c.awaited[id]; waiting && !refused {
-		c.awaited[id] = true
-		return true, nil
+
+	for i, cmd := range c.abandoned {
+		if cmd.id != id {
+			continue
+		}
+		if cmd.replyType == "" {
+			c.failLocked(refusal)
+			return
+		}
+		// in place of the reply
+		cmd.replyOwed = false
+		c.settleAbandoned(i)
+		return
 	}
-	return false, nil
+
+	// Nobody is waiting on the command, and nothing is owed to it. If it
+	// is one of the last few it is known whether it had a reply, and
+	// otherwise the error is taken at its word.
+	for _, cmd := range c.recent {
+		if cmd.id == id {
+			cmdType = ""
+			if cmd.replyType != "" {
+				return
+			}
+		}
+	}
+	if !hasReply[cmdType] {
+		c.failLocked(refusal)
+	}
 }
 
-// ackArrived is called by the reader for every ack, before anything that
-// follows it is looked at. The caller holds pendingMsgMu.
+// ackArrived is called by the reader for every ack, with pendingMsgMu held.
 //
 // The server answers commands in the order it gets them. Once the command
 // now in flight is acked, whatever the server had to say about the ones
@@ -1038,101 +1217,95 @@ func (c *Client) errorArrived(raw []byte) (keep bool, fatal error) {
 // here is what keeps one lost reply from costing every later command of
 // the kind its own reply. It has to happen as the ack is read: the reply
 // to the command in flight comes right behind.
-func (c *Client) ackArrived(raw []byte) {
-	if len(c.abandoned) == 0 {
+//
+// The ack then goes to the command it names, if its caller is waiting for
+// one. A repeat, or one for a command that was given up on, is dropped. One
+// that names no command of ours is a protocol error: the command that is
+// waiting for its ack, if there is one, fails with it, and otherwise it is
+// dropped too, and does not fail the command that comes next. On a session
+// that has failed it is always dropped.
+func (c *Client) ackArrived(id string) {
+	if id == "" {
 		return
 	}
-	var ack msgs.Ack
-	if json.Unmarshal(raw, &ack) != nil || ack.ID == "" || ack.ID != c.inFlightID {
-		return
+	if id == c.inFlightID && len(c.abandoned) > 0 {
+		kept := c.abandoned[:0:0]
+		for _, cmd := range c.abandoned {
+			if cmd.seq >= c.inFlightSeq {
+				kept = append(kept, cmd)
+			}
+		}
+		c.abandoned = kept
 	}
-	kept := c.abandoned[:0:0]
-	for _, cmd := range c.abandoned {
-		if cmd.seq >= c.inFlightSeq {
-			kept = append(kept, cmd)
+
+	for i, cmd := range c.abandoned {
+		if cmd.ackOwed && cmd.id == id {
+			cmd.ackOwed = false
+			c.settleAbandoned(i)
+			return
 		}
 	}
-	c.abandoned = kept
+
+	if w := c.awaited[id]; w != nil {
+		if !w.acked {
+			w.acked = true
+			w.wakeUp()
+		}
+		return
+	}
+	for _, cmd := range c.recent {
+		if cmd.id == id {
+			return
+		}
+	}
+	if c.failErr != nil {
+		// On a failed session commands are sent without waiting for
+		// their acks, which can then come at any time later.
+		return
+	}
+	// at most one command is waiting for its ack: see sendCmd
+	for _, w := range c.awaited {
+		if !w.acked && w.wrongAck == "" {
+			w.wrongAck = id
+			w.wakeUp()
+		}
+	}
 }
 
-// abandon records a command that nobody is waiting on any more. What the
-// server owes it is dropped: at once if it has already come, or when it
-// comes.
-func (c *Client) abandon(cmd *abandonedCmd) {
-	c.pendingMsgMu.Lock()
-	defer c.pendingMsgMu.Unlock()
-
-	if c.readErr != nil {
-		// Nothing more will be taken from the server, so nothing is
-		// owed, and there is nothing left to clear these away.
-		return
-	}
-	c.abandoned = append(c.abandoned, cmd)
-
-	kept := c.pendingMsgs[:0:0]
-	for _, pending := range c.pendingMsgs {
-		if !c.dropIfAbandoned(pending.msgType, pending.raw) {
-			kept = append(kept, pending)
+// replyArrived is called by the reader for every message that is not a
+// mailbox message, an ack or an error, with pendingMsgMu held.
+//
+// Replies carry no id. Commands are answered in the order they were sent,
+// so the first reply of a type belongs to the oldest command that is owed
+// one: an abandoned one, whose reply is dropped, before the one being
+// waited on. A reply that nobody is owed is dropped, as is every message
+// of a type that no command is answered with.
+func (c *Client) replyArrived(msgType string, raw []byte) {
+	for i, cmd := range c.abandoned {
+		if cmd.replyOwed && cmd.replyType == msgType {
+			cmd.replyOwed = false
+			c.settleAbandoned(i)
+			return
 		}
 	}
-	c.pendingMsgs = kept
+
+	// at most one command of a kind is waited on: see request
+	for _, w := range c.awaited {
+		if w.replyType == msgType && w.acked && !w.replied && w.refusal == nil {
+			w.reply = raw
+			w.replied = true
+			w.wakeUp()
+			return
+		}
+	}
 }
 
-// dropIfAbandoned reports whether a message from the server answers a
-// command that nobody is waiting on any more, and is to be dropped. The
-// caller holds pendingMsgMu.
-func (c *Client) dropIfAbandoned(msgType string, raw []byte) bool {
-	if len(c.abandoned) == 0 {
-		return false
+// settleAbandoned forgets the abandoned command at index i if the server
+// owes it nothing more. The caller holds pendingMsgMu.
+func (c *Client) settleAbandoned(i int) {
+	if cmd := c.abandoned[i]; !cmd.ackOwed && !cmd.replyOwed {
+		c.abandoned = append(c.abandoned[:i:i], c.abandoned[i+1:]...)
 	}
-
-	settle := func(i int) {
-		if cmd := c.abandoned[i]; !cmd.ackOwed && !cmd.replyOwed {
-			c.abandoned = append(c.abandoned[:i:i], c.abandoned[i+1:]...)
-		}
-	}
-
-	switch msgType {
-	case "ack":
-		var ack msgs.Ack
-		if json.Unmarshal(raw, &ack) != nil {
-			return false
-		}
-		for i, cmd := range c.abandoned {
-			if cmd.ackOwed && cmd.id == ack.ID {
-				cmd.ackOwed = false
-				settle(i)
-				return true
-			}
-		}
-	case "error":
-		// The server sends this in place of the reply.
-		var serverErr msgs.Error
-		if json.Unmarshal(raw, &serverErr) != nil {
-			return false
-		}
-		orig, _ := serverErr.Orig.(map[string]interface{})
-		id, _ := orig["id"].(string)
-		for i, cmd := range c.abandoned {
-			if cmd.id == id {
-				cmd.replyOwed = false
-				settle(i)
-				return true
-			}
-		}
-	default:
-		// Replies carry no id. Commands are answered in the order they
-		// were sent, so the first reply of a type belongs to the oldest
-		// command that is owed one.
-		for i, cmd := range c.abandoned {
-			if cmd.replyOwed && cmd.replyType == msgType {
-				cmd.replyOwed = false
-				settle(i)
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // prepareMsg populates the ID and Type fields for a message.
@@ -1207,7 +1380,7 @@ func (c *Client) allocateNameplate(ctx context.Context) (*msgs.AllocatedResp, er
 		allocedResp msgs.AllocatedResp
 	)
 
-	err := c.request(ctx, &allocReq, &allocedResp)
+	err := c.request(ctx, &allocReq, &allocedResp, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1222,7 +1395,7 @@ func (c *Client) claimNameplate(ctx context.Context, nameplate string) (*msgs.Cl
 		Nameplate: nameplate,
 	}
 
-	err := c.request(ctx, &claimReq, &claimResp)
+	err := c.request(ctx, &claimReq, &claimResp, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1237,7 +1410,7 @@ func (c *Client) releaseNameplate(ctx context.Context, nameplate string) error {
 		Nameplate: nameplate,
 	}
 
-	err := c.request(ctx, &releaseReq, &releasedResp)
+	err := c.request(ctx, &releaseReq, &releasedResp, true)
 	if err != nil {
 		return err
 	}
@@ -1258,11 +1431,16 @@ func (c *Client) openMailbox(ctx context.Context, mailbox string) error {
 	return err
 }
 
-// readMessages reads off the websocket and dispatches messages
-// to either pendingMsg or pendingMailboxMsg.
+// readMessages reads off the websocket and hands each message to dispatch.
 //
 // It is given the connection rather than reading c.wsClient, which Close
 // sets to nil: a read started after that would dereference it.
+//
+// It stops only when the connection can no longer be read: the connection
+// was lost, Close closed it, or the server sent a message over the size
+// limit, which the library answers by closing the connection. An error
+// from the server, or a message that cannot be decoded, fails the session
+// but does not stop the reading: see failErr.
 //
 // Reading does not stop the moment ctx is cancelled. Giving up on a read
 // closes the connection, and a caller that has been cancelled still has
@@ -1271,25 +1449,6 @@ func (c *Client) openMailbox(ctx context.Context, mailbox string) error {
 // grace, or until Close, whichever comes first. Everything that waits
 // on the connection watches ctx itself, so the caller is not kept waiting.
 func (c *Client) readMessages(ctx context.Context, ws *websocket.Conn, grace time.Duration) {
-	stopErr := errors.New("rendezvous connection closed")
-	defer func() {
-		c.stopWaiters(stopErr)
-	}()
-
-	// However reading ends, nothing will see what the server sends from
-	// now on, and the connection must not be left open for good. When it
-	// was the server's message that could not be read, the connection
-	// itself still works, and the caller may want to say goodbye on it:
-	// it is given the same grace as after a cancel.
-	unreadable := false
-	defer func() {
-		if unreadable {
-			time.AfterFunc(grace, func() { ws.CloseNow() })
-		} else {
-			ws.CloseNow()
-		}
-	}()
-
 	readCtx, stopReading := context.WithCancel(context.Background())
 	defer stopReading()
 	stopWatching := context.AfterFunc(ctx, func() {
@@ -1303,108 +1462,87 @@ func (c *Client) readMessages(ctx context.Context, ws *websocket.Conn, grace tim
 	})
 	defer stopWatching()
 
-	// refused is set once the server has refused something that ends the
-	// session. The connection itself still works, and the caller may want
-	// to say goodbye on it: it is kept for grace, or until Close. What the
-	// server sends meanwhile is read and thrown away, so that it does not
-	// back up and stop the server from reading the goodbye.
-	refused := false
-
 	for {
 		_, msg, err := ws.Read(readCtx)
 		if err != nil {
-			if refused {
-				break
-			}
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				// However the connection ended, the caller had
 				// already given up on it.
 				err = ctxErr
 			}
 			wrappedErr := fmt.Errorf("WS Read: %w", err)
-			stopErr = wrappedErr
 			c.closeWithError(wrappedErr)
-			break
-		}
-		if refused {
-			continue
-		}
-
-		var genericMsg msgs.GenericServerMsg
-		err = json.Unmarshal(msg, &genericMsg)
-		if err != nil {
-			wrappedErr := fmt.Errorf("JSON unmarshal: %s", err)
-			unreadable = true
-			stopErr = wrappedErr
-			c.closeWithError(wrappedErr)
-			break
+			// The reason is on record before the connection is
+			// closed: a command written from now on is refused with
+			// it, and not with what a write to a closed connection
+			// returns.
+			c.stopWaiters(wrappedErr)
+			// Nothing will see what the server sends from now on, and
+			// the connection must not be left open for good.
+			ws.CloseNow()
+			return
 		}
 
-		if genericMsg.Type == "message" {
-			var mm msgs.Message
-			err := json.Unmarshal(msg, &mm)
-			if err != nil {
-				wrappedErr := fmt.Errorf("JSON unmarshal: %s", err)
-				unreadable = true
-				stopErr = wrappedErr
-				c.closeWithError(wrappedErr)
-				break
-			}
+		c.dispatch(msg)
+	}
+}
 
-			mboxMsg := MailboxEvent{
-				Side:  mm.Side,
-				Phase: mm.Phase,
-				Body:  mm.Body,
-			}
+// dispatch takes one message from the server to whoever it is for.
+func (c *Client) dispatch(raw []byte) {
+	var genericMsg msgs.GenericServerMsg
+	if err := json.Unmarshal(raw, &genericMsg); err != nil {
+		// The connection itself still works, and what the caller has
+		// left to say on it can still be said.
+		c.fail(fmt.Errorf("JSON unmarshal: %s", err))
+		return
+	}
 
-			c.pendingMsgMu.Lock()
-			c.mailboxMsgs = append(c.mailboxMsgs, mboxMsg)
-			maxOffset := len(c.mailboxMsgs) - 1
-
-			for _, waiter := range c.pendingMailboxWaiters {
-				select {
-				case waiter <- maxOffset:
-				default:
-				}
-			}
-			c.pendingMsgMu.Unlock()
-		} else {
-			nextID := atomic.AddUint32(&c.pendingMsgIDCntr, 1)
-
-			c.pendingMsgMu.Lock()
-			if genericMsg.Type == "ack" {
-				c.ackArrived(msg)
-			}
-			if genericMsg.Type == "error" {
-				keep, fatal := c.errorArrived(msg)
-				if !keep {
-					c.pendingMsgMu.Unlock()
-					if fatal != nil {
-						refused = true
-						c.closeWithError(fatal)
-						c.stopWaiters(fatal)
-						defer time.AfterFunc(grace, stopReading).Stop()
-					}
-					continue
-				}
-			} else if c.dropIfAbandoned(genericMsg.Type, msg) {
-				c.pendingMsgMu.Unlock()
-				continue
-			}
-			c.pendingMsgs = append(c.pendingMsgs, pendingMsg{
-				id:      nextID,
-				msgType: genericMsg.Type,
-				raw:     msg,
-			})
-
-			for _, waiter := range c.pendingMsgWaiters {
-				select {
-				case waiter <- nextID:
-				default:
-				}
-			}
-			c.pendingMsgMu.Unlock()
+	if genericMsg.Type == "message" {
+		var mm msgs.Message
+		if err := json.Unmarshal(raw, &mm); err != nil {
+			c.fail(fmt.Errorf("JSON unmarshal: %s", err))
+			return
+		}
+		if mm.Side == c.sideID {
+			// our own message, which the server sends back to us and
+			// no listener is given
+			return
 		}
 
+		c.pendingMsgMu.Lock()
+		defer c.pendingMsgMu.Unlock()
+
+		size := len(mm.Side) + len(mm.Phase) + len(mm.Body)
+		if size > maxMailboxBytes-c.mailboxBytes {
+			c.failLocked(errors.New("the rendezvous server sent more mailbox messages than can be kept"))
+			return
+		}
+		c.mailboxBytes += size
+		c.mailboxMsgs = append(c.mailboxMsgs, MailboxEvent{
+			Side:  mm.Side,
+			Phase: mm.Phase,
+			Body:  mm.Body,
+		})
+		maxOffset := len(c.mailboxMsgs) - 1
+
+		for _, waiter := range c.pendingMailboxWaiters {
+			select {
+			case waiter <- maxOffset:
+			default:
+			}
+		}
+		return
+	}
+
+	c.pendingMsgMu.Lock()
+	defer c.pendingMsgMu.Unlock()
+
+	switch genericMsg.Type {
+	case "ack":
+		c.ackArrived(genericMsg.ID)
+	case "error":
+		c.errorArrived(raw)
+	default:
+		c.replyArrived(genericMsg.Type, raw)
 	}
 }

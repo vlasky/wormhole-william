@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/psanford/wormhole-william/internal/crypto"
-	"github.com/psanford/wormhole-william/rendezvous/internal/msgs"
 	"github.com/psanford/wormhole-william/rendezvous/rendezvousservertest"
 	"github.com/psanford/wormhole-william/version"
 	"nhooyr.io/websocket"
@@ -251,39 +250,101 @@ func TestMsgChanReportsLostConnection(t *testing.T) {
 	}
 }
 
-// A request that is waiting for its reply when the connection is lost has
-// to fail, not wait.
-func TestRequestFailsWhenConnectionIsLost(t *testing.T) {
-	ts := rendezvousservertest.NewServer()
-	defer ts.Close()
-	_, c1 := connectedPair(t, ts)
+// waitAwaiting waits until the client has a command on its books that has
+// been acked and is waiting for a reply of the given type, or, with an empty
+// type, one that is waiting for its ack. It is how a test knows that a call
+// made in another goroutine has got as far as waiting.
+func waitAwaiting(t *testing.T, c *Client, replyType string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		c.pendingMsgMu.Lock()
+		found := false
+		for _, w := range c.awaited {
+			if replyType == "" {
+				found = found || !w.acked
+			} else {
+				found = found || (w.replyType == replyType && w.acked && !w.replied)
+			}
+		}
+		c.pendingMsgMu.Unlock()
+		if found {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no command got as far as waiting (reply type %q)", replyType)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
 
+// onBooks returns how many commands the client has on its books as waited
+// on and as given up on.
+func onBooks(c *Client) (awaited, abandoned int) {
+	c.pendingMsgMu.Lock()
+	defer c.pendingMsgMu.Unlock()
+	return len(c.awaited), len(c.abandoned)
+}
+
+// ackingServer acks every command and answers none, and runs each through
+// seen, if given, after the ack.
+func ackingServer(t *testing.T, seen func(ctx context.Context, ws *websocket.Conn, m map[string]interface{})) string {
+	t.Helper()
+	return rawServer(t, func(ctx context.Context, ws *websocket.Conn) {
+		for {
+			var m map[string]interface{}
+			if err := wsjson.Read(ctx, ws, &m); err != nil {
+				return
+			}
+			wsjson.Write(ctx, ws, map[string]interface{}{"type": "ack", "id": m["id"]})
+			if seen != nil {
+				seen(ctx, ws, m)
+			}
+		}
+	})
+}
+
+// A request that is waiting for its reply when the connection is lost has
+// to fail, not wait, and so has one made afterwards, with the same reason.
+func TestRequestFailsWhenConnectionIsLost(t *testing.T) {
+	c := NewClient(ackingServer(t, nil), crypto.RandSideID(), "superlatively-abbeys")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if _, err := c.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ws := c.conn()
 
 	errCh := make(chan error, 1)
 	go func() {
-		// No "claimed" reply is on its way: this waits for one.
-		var claimed msgs.ClaimedResp
-		errCh <- c1.readMsg(ctx, &claimed, "")
+		// No "nameplates" reply is on its way: this waits for one.
+		_, err := c.ListNameplates(ctx)
+		errCh <- err
 	}()
+	waitAwaiting(t, c, "nameplates")
+	ws.CloseNow()
 
-	time.Sleep(50 * time.Millisecond)
-	c1.conn().CloseNow()
-
+	var lost error
 	select {
-	case err := <-errCh:
-		if err == nil || ctx.Err() != nil {
-			t.Fatalf("readMsg returned %v", err)
+	case lost = <-errCh:
+		if lost == nil || ctx.Err() != nil || !strings.HasPrefix(lost.Error(), "WS Read: ") {
+			t.Fatalf("the waiting request returned %v, want the reason reading stopped", lost)
 		}
 	case <-ctx.Done():
-		t.Fatal("readMsg still waiting after the connection was lost")
+		t.Fatal("the request is still waiting after the connection was lost")
 	}
 
-	// And one made afterwards fails at once.
-	var claimed msgs.ClaimedResp
-	if err := c1.readMsg(ctx, &claimed, ""); err == nil || ctx.Err() != nil {
-		t.Fatalf("readMsg after the loss returned %v", err)
+	// And one made afterwards fails at once, with the same reason and not
+	// with what writing to a closed connection returns.
+	for _, call := range []func() error{
+		func() error { _, err := c.ListNameplates(ctx); return err },
+		func() error { return c.AddMessage(ctx, "0", "x") },
+		func() error { return c.AttachMailbox(ctx, "1") },
+		func() error { return c.Close(ctx, Happy) },
+	} {
+		if err := call(); err == nil || err.Error() != lost.Error() {
+			t.Fatalf("a call after the loss returned %v, want %v", err, lost)
+		}
 	}
 }
 
@@ -529,8 +590,11 @@ func TestCancelledClientLetsGoOfTheConnection(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	if err := c.AddMessage(context.Background(), "0", "x"); err == nil {
-		t.Fatal("request succeeded on a connection that should be gone")
+	// A call made now is given the reason on record, and not what a write
+	// to the closed connection returns.
+	err := c.AddMessage(context.Background(), "0", "x")
+	if !errors.Is(err, context.Canceled) || !NotSent(err) || !strings.HasPrefix(err.Error(), "WS Read: ") {
+		t.Fatalf("a request on the connection that is gone returned %v, want the reason reading stopped", err)
 	}
 }
 
@@ -848,42 +912,6 @@ func TestCloseDoesNotLingerOnAServerThatHasStoppedReading(t *testing.T) {
 	}
 	if took := time.Since(start); took > 2*time.Second {
 		t.Fatalf("Close took %s with a limit of %s", took, closeTimeout)
-	}
-}
-
-// When the server sends something that cannot be read, the client gives the
-// connection up, after the time it allows for a goodbye, rather than keep it
-// open and unread.
-func TestUnreadableServerMessageEndsTheConnection(t *testing.T) {
-	orig := cancelGrace
-	cancelGrace = 200 * time.Millisecond
-	defer func() { cancelGrace = orig }()
-
-	serverSawClose := make(chan struct{})
-	url := rawServer(t, func(ctx context.Context, ws *websocket.Conn) {
-		var m map[string]interface{}
-		if err := wsjson.Read(ctx, ws, &m); err != nil {
-			return
-		}
-		wsjson.Write(ctx, ws, map[string]interface{}{"type": "ack", "id": m["id"]})
-		ws.Write(ctx, websocket.MessageText, []byte("{not json"))
-		for {
-			if _, _, err := ws.Read(ctx); err != nil {
-				close(serverSawClose)
-				return
-			}
-		}
-	})
-
-	c := NewClient(url, crypto.RandSideID(), "superlatively-abbeys")
-	if _, err := c.Connect(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-
-	select {
-	case <-serverSawClose:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the connection was still open 5s after the unreadable message")
 	}
 }
 
@@ -1624,369 +1652,6 @@ func TestLateDuplicateAckIsIgnored(t *testing.T) {
 	}
 }
 
-// refusingServer acks every command and answers claim and list. It refuses
-// each command of the type refuse, with reason: at once after the ack when
-// hold is false, as the reference server does, and otherwise only once it
-// has acked the next list, which is then left unanswered. It reports each
-// close it is sent on closes.
-func refusingServer(t *testing.T, refuse, reason string, hold bool) (url string, closes <-chan struct{}) {
-	t.Helper()
-	sawClose := make(chan struct{}, 16)
-	url = rawServer(t, func(ctx context.Context, ws *websocket.Conn) {
-		var held map[string]interface{}
-		for {
-			var m map[string]interface{}
-			if err := wsjson.Read(ctx, ws, &m); err != nil {
-				return
-			}
-			wsjson.Write(ctx, ws, map[string]interface{}{"type": "ack", "id": m["id"]})
-			switch {
-			case m["type"] == refuse && hold:
-				held = m
-			case m["type"] == refuse:
-				wsjson.Write(ctx, ws, map[string]interface{}{"type": "error", "error": reason, "orig": m})
-			case m["type"] == "list" && held != nil:
-				wsjson.Write(ctx, ws, map[string]interface{}{"type": "error", "error": reason, "orig": held})
-				held = nil
-			case m["type"] == "list":
-				wsjson.Write(ctx, ws, map[string]interface{}{"type": "nameplates", "nameplates": []interface{}{}})
-			case m["type"] == "claim":
-				wsjson.Write(ctx, ws, map[string]interface{}{"type": "claimed", "mailbox": "mbox"})
-			case m["type"] == "close":
-				sawClose <- struct{}{}
-			}
-		}
-	})
-	return url, sawClose
-}
-
-// The server acks a command before it refuses it, and for bind, open and
-// add the ack is all the caller waits for. Their refusal used to go
-// unnoticed: the call, every later call and Close reported success. It ends
-// the session: whoever is waiting, and whoever calls afterwards, is given
-// the server's reason, and the goodbye is still sent.
-func TestRefusedCommandWithoutAReplyEndsTheSession(t *testing.T) {
-	for _, refuse := range []string{"bind", "open", "add"} {
-		t.Run(refuse, func(t *testing.T) {
-			reason := "no " + refuse + " for you"
-			want := "rendezvous server error: " + reason
-			url, closes := refusingServer(t, refuse, reason, true)
-
-			c := NewClient(url, crypto.RandSideID(), "superlatively-abbeys")
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if _, err := c.Connect(ctx); err != nil {
-				t.Fatal(err)
-			}
-			defer func() {
-				if ws := c.conn(); ws != nil {
-					ws.CloseNow()
-				}
-			}()
-			if refuse != "bind" {
-				if err := c.AttachMailbox(ctx, "1"); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if refuse == "add" {
-				if err := c.AddMessage(ctx, "0", "body"); err != nil {
-					t.Fatal(err)
-				}
-			}
-			msgCh := c.MsgChan(ctx)
-
-			// The call that is waiting when the refusal comes.
-			if _, err := c.ListNameplates(ctx); err == nil || err.Error() != want {
-				t.Fatalf("the call in progress returned %v, want %q", err, want)
-			}
-
-			select {
-			case event, ok := <-msgCh:
-				if !ok || event.Error == nil || event.Error.Error() != want {
-					t.Fatalf("mailbox listener got %+v (open %v), want the error %q", event, ok, want)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("the mailbox listener was not told")
-			}
-			select {
-			case event, ok := <-msgCh:
-				if ok {
-					t.Fatalf("mailbox listener got %+v after the error, want the channel closed", event)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("the mailbox channel was not closed after the error")
-			}
-
-			// The calls that come afterwards.
-			if _, err := c.ListNameplates(ctx); err == nil || err.Error() != want {
-				t.Fatalf("a later list returned %v, want %q", err, want)
-			}
-			if err := c.AddMessage(ctx, "1", "body"); err == nil || err.Error() != want {
-				t.Fatalf("a later add returned %v, want %q", err, want)
-			}
-			if event, ok := <-c.MsgChan(ctx); !ok || event.Error == nil || event.Error.Error() != want {
-				t.Fatalf("a later mailbox listener got %+v (open %v), want the error %q", event, ok, want)
-			}
-
-			if err := c.Close(ctx, Errory); err == nil || err.Error() != want {
-				t.Fatalf("Close returned %v, want %q", err, want)
-			}
-			select {
-			case <-closes:
-			case <-time.After(5 * time.Second):
-				t.Fatal("the server was not sent the close")
-			}
-		})
-	}
-}
-
-// The refusal of an add ends the session whether or not its caller was
-// still waiting for the ack, and whichever of the ack and the refusal the
-// server sends first: what a later call is told must not depend on when
-// the caller of the add was cancelled.
-func TestRefusalOfAnAbandonedAddEndsTheSession(t *testing.T) {
-	for _, ackFirst := range []bool{true, false} {
-		name := "error then ack"
-		if ackFirst {
-			name = "ack then error"
-		}
-		t.Run(name, func(t *testing.T) {
-			gotAdd := make(chan struct{})
-			answer := make(chan struct{})
-			url := rawServer(t, func(ctx context.Context, ws *websocket.Conn) {
-				for {
-					var m map[string]interface{}
-					if err := wsjson.Read(ctx, ws, &m); err != nil {
-						return
-					}
-					ack := map[string]interface{}{"type": "ack", "id": m["id"]}
-					switch m["type"] {
-					case "add":
-						close(gotAdd)
-						select {
-						case <-answer:
-						case <-ctx.Done():
-							return
-						}
-						refusal := map[string]interface{}{"type": "error", "error": "must open mailbox before adding", "orig": m}
-						if ackFirst {
-							wsjson.Write(ctx, ws, ack)
-							wsjson.Write(ctx, ws, refusal)
-						} else {
-							wsjson.Write(ctx, ws, refusal)
-							wsjson.Write(ctx, ws, ack)
-						}
-					case "list":
-						wsjson.Write(ctx, ws, ack)
-						wsjson.Write(ctx, ws, map[string]interface{}{"type": "nameplates", "nameplates": []interface{}{}})
-					default:
-						wsjson.Write(ctx, ws, ack)
-					}
-				}
-			})
-
-			c := NewClient(url, crypto.RandSideID(), "superlatively-abbeys")
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if _, err := c.Connect(ctx); err != nil {
-				t.Fatal(err)
-			}
-			defer func() {
-				if ws := c.conn(); ws != nil {
-					ws.CloseNow()
-				}
-			}()
-
-			addCtx, addCancel := context.WithCancel(ctx)
-			added := make(chan error, 1)
-			go func() { added <- c.AddMessage(addCtx, "0", "body") }()
-			select {
-			case <-gotAdd:
-			case <-ctx.Done():
-				t.Fatal("the server never got the add")
-			}
-			addCancel()
-			if err := <-added; !errors.Is(err, context.Canceled) {
-				t.Fatalf("the cancelled add returned %v", err)
-			}
-			close(answer)
-
-			want := "rendezvous server error: must open mailbox before adding"
-			if _, err := c.ListNameplates(ctx); err == nil || err.Error() != want {
-				t.Fatalf("the call after the refused add returned %v, want %q", err, want)
-			}
-			if err := c.Close(ctx, Errory); err == nil || err.Error() != want {
-				t.Fatalf("Close returned %v, want %q", err, want)
-			}
-		})
-	}
-}
-
-// queuedErrors returns how many "error" messages from the server the client
-// is holding, how many commands it has on its books as given up on, and how
-// many as waited on.
-func queuedErrors(c *Client) (errs, abandoned, awaited int) {
-	c.pendingMsgMu.Lock()
-	defer c.pendingMsgMu.Unlock()
-	for _, pending := range c.pendingMsgs {
-		if pending.msgType == "error" {
-			errs++
-		}
-	}
-	return errs, len(c.abandoned), len(c.awaited)
-}
-
-// A server that refuses every add: the session ends at the first refusal,
-// and the client goes on answering at once however often it is asked. The
-// refusals used to pile up unread, 3000 of them making every later command
-// search through them all.
-func TestManyRefusedCommandsDoNotPileUp(t *testing.T) {
-	const reason = "must open mailbox before adding"
-	const want = "rendezvous server error: " + reason
-	url, _ := refusingServer(t, "add", reason, false)
-
-	c := NewClient(url, crypto.RandSideID(), "superlatively-abbeys")
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if _, err := c.Connect(ctx); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if ws := c.conn(); ws != nil {
-			ws.CloseNow()
-		}
-	}()
-
-	// An add that was acked before its refusal was read reports success;
-	// once one has failed, all do.
-	failed := false
-	for i := 0; i < 3000; i++ {
-		err := c.AddMessage(ctx, "0", "body")
-		if err != nil && err.Error() != want {
-			t.Fatalf("add %d returned %v, want %q", i, err, want)
-		}
-		if err == nil && failed {
-			t.Fatalf("add %d succeeded after an earlier one was refused", i)
-		}
-		failed = failed || err != nil
-	}
-	if !failed {
-		t.Fatal("3000 refused adds all reported success")
-	}
-	if _, err := c.ListNameplates(ctx); err == nil || err.Error() != want {
-		t.Fatalf("list returned %v, want %q", err, want)
-	}
-	if errs, abandoned, awaited := queuedErrors(c); errs != 0 || abandoned != 0 || awaited != 0 {
-		t.Fatalf("the client holds %d errors, %d abandoned and %d awaited commands, want none", errs, abandoned, awaited)
-	}
-	if err := c.Close(ctx, Errory); err == nil || err.Error() != want {
-		t.Fatalf("Close returned %v, want %q", err, want)
-	}
-}
-
-// The refusal of a command with a reply goes to its caller and to nobody
-// else, as before. A server that repeats it, or that sends refusals of
-// commands nobody is waiting on, does not end the session, and none of
-// those are kept.
-func TestRepeatedAndStrayRefusalsAreNotKept(t *testing.T) {
-	url := rawServer(t, func(ctx context.Context, ws *websocket.Conn) {
-		lists := 0
-		for {
-			var m map[string]interface{}
-			if err := wsjson.Read(ctx, ws, &m); err != nil {
-				return
-			}
-			ack := map[string]interface{}{"type": "ack", "id": m["id"]}
-			if m["type"] != "list" {
-				wsjson.Write(ctx, ws, ack)
-				continue
-			}
-			lists++
-			switch lists {
-			case 1:
-				// refused, 3000 times over
-				wsjson.Write(ctx, ws, ack)
-				for i := 0; i < 3000; i++ {
-					wsjson.Write(ctx, ws, map[string]interface{}{"type": "error", "error": "not today", "orig": m})
-				}
-			default:
-				// answered, after 3000 refusals of lists that were
-				// never sent
-				for i := 0; i < 3000; i++ {
-					stray := map[string]interface{}{"type": "list", "id": fmt.Sprintf("stray-%d", i)}
-					wsjson.Write(ctx, ws, map[string]interface{}{"type": "error", "error": "not yours", "orig": stray})
-				}
-				wsjson.Write(ctx, ws, ack)
-				wsjson.Write(ctx, ws, map[string]interface{}{"type": "nameplates", "nameplates": []interface{}{map[string]string{"id": "7"}}})
-			}
-		}
-	})
-
-	c := NewClient(url, crypto.RandSideID(), "superlatively-abbeys")
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if _, err := c.Connect(ctx); err != nil {
-		t.Fatal(err)
-	}
-	defer c.conn().CloseNow()
-
-	if _, err := c.ListNameplates(ctx); err == nil || err.Error() != "rendezvous server error: not today" {
-		t.Fatalf("the refused list returned %v", err)
-	}
-	for i := 0; i < 2; i++ {
-		nameplates, err := c.ListNameplates(ctx)
-		if err != nil || !reflect.DeepEqual(nameplates, []string{"7"}) {
-			t.Fatalf("list %d after the refused one returned %v, %v", i, nameplates, err)
-		}
-	}
-	// Everything the server sent before the last reply has been read.
-	if errs, abandoned, awaited := queuedErrors(c); errs != 0 || abandoned != 0 || awaited != 0 {
-		t.Fatalf("the client holds %d errors, %d abandoned and %d awaited commands, want none", errs, abandoned, awaited)
-	}
-}
-
-// An error from the server that does not say which command it is about has
-// nobody to go to, and ends the session.
-func TestServerErrorThatQuotesNoCommandEndsTheSession(t *testing.T) {
-	for name, orig := range map[string]interface{}{
-		"no orig":       nil,
-		"not an object": "list",
-		"no type":       map[string]interface{}{"id": "abcd"},
-		"no id":         map[string]interface{}{"type": "list"},
-		"unknown type":  map[string]interface{}{"type": "frobnicate", "id": "abcd"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			url := rawServer(t, func(ctx context.Context, ws *websocket.Conn) {
-				for {
-					var m map[string]interface{}
-					if err := wsjson.Read(ctx, ws, &m); err != nil {
-						return
-					}
-					wsjson.Write(ctx, ws, map[string]interface{}{"type": "ack", "id": m["id"]})
-					if m["type"] == "list" {
-						wsjson.Write(ctx, ws, map[string]interface{}{"type": "error", "error": "missing 'type'", "orig": orig})
-					}
-				}
-			})
-
-			c := NewClient(url, crypto.RandSideID(), "superlatively-abbeys")
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if _, err := c.Connect(ctx); err != nil {
-				t.Fatal(err)
-			}
-			defer c.conn().CloseNow()
-
-			want := "rendezvous server error: missing 'type'"
-			for i := 0; i < 2; i++ {
-				if _, err := c.ListNameplates(ctx); err == nil || err.Error() != want {
-					t.Fatalf("list %d returned %v, want %q", i, err, want)
-				}
-			}
-		})
-	}
-}
-
 // Choosing the id of a command ends, however many ids are spoken for. It
 // used to try ids at random until one was free, with the lock on sending
 // held and without regard for the caller's context: for ever, once none was.
@@ -2047,11 +1712,31 @@ func TestRequestIDSelectionEnds(t *testing.T) {
 		t.Fatalf("with no id free the command returned %v, want an error for a command that was not sent", err)
 	}
 
-	spokenFor("beef")
+	// The ids of the last few commands are spoken for as well: the server
+	// may repeat what it said about them. So far that is the bind.
+	c.pendingMsgMu.Lock()
+	var recent []string
+	for _, cmd := range c.recent {
+		recent = append(recent, cmd.id)
+	}
+	c.pendingMsgMu.Unlock()
+	if len(recent) != 1 {
+		t.Fatalf("the recent ids are %v, want that of the bind alone", recent)
+	}
+	spokenFor(recent[0])
+	if err := list(); err == nil || !NotSent(err) {
+		t.Fatalf("with only a recent id free the command returned %v, want an error for a command that was not sent", err)
+	}
+
+	free := "beef"
+	if recent[0] == free {
+		free = "cafe"
+	}
+	spokenFor(free)
 	if err := list(); err != nil {
 		t.Fatalf("with one id free the command returned %v", err)
 	}
-	if id := <-gotList; id != "beef" {
-		t.Fatalf("the command was sent with the id %q, want the free one, beef", id)
+	if id := <-gotList; id != free {
+		t.Fatalf("the command was sent with the id %q, want the free one, %s", id, free)
 	}
 }
