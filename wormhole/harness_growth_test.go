@@ -43,7 +43,9 @@ func hFloodCount(def int) int {
 // hFloodLimit is how long a transfer may take that has count unasked-for
 // messages in front of it.
 func hFloodLimit(count int) time.Duration {
-	return 3*time.Second + time.Duration(count/1000)*100*time.Millisecond
+	// Under the race detector, reading a thousand messages and dropping
+	// them takes about 170ms; a peer's message is a round trip each.
+	return 10*time.Second + time.Duration(count/1000)*time.Second
 }
 
 // A sender that sends 100,000 records with nothing in them, and then the
@@ -134,7 +136,8 @@ var hFloods = []struct {
 	fatal bool
 }{
 	{"welcome", `{"type":"welcome","welcome":{"motd":"again"}}`, false},
-	{"ack", `{"type":"ack","id":"ffff"}`, false},
+	// an ack for a command that was not sent is an error by design
+	{"ack", `{"type":"ack","id":"ffff"}`, true},
 	{"allocated", `{"type":"allocated","nameplate":"99"}`, false},
 	{"claimed", `{"type":"claimed","mailbox":"other"}`, false},
 	{"released", `{"type":"released"}`, false},
