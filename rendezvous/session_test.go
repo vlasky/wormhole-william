@@ -384,8 +384,24 @@ func TestFailedSessionReportsTheReasonAndCanStillSayGoodbye(t *testing.T) {
 			late := c.MsgChan(ctx)
 			wantErrorEvent(t, late, want)
 			wantBody(t, late, "from the other side")
+			if phase, ok := RefusedMessage(err); ok != (how == "add refused") || (ok && phase != "0") {
+				t.Fatalf("the error is reported as the refusal of a message: %v, phase %q", ok, phase)
+			}
 
-			wantErr(t, "Close", d.goodbye(c, Errory), want)
+			if how == "undecodable message" {
+				// A server that does not speak the protocol is told
+				// goodbye and not waited for: nothing here answers
+				// the close, and the time Close would wait is far
+				// longer than this test allows it.
+				defer func(orig time.Duration) { closeTimeout = orig }(closeTimeout)
+				closeTimeout = time.Minute
+				wantErr(t, "Close", result(t, "Close", async(func() error { return c.Close(ctx, Errory) })), want)
+				if closeCmd := d.expect("close"); closeCmd["mood"] != "errory" {
+					t.Fatalf("the server got the close %v, want the mood errory", closeCmd)
+				}
+			} else {
+				wantErr(t, "Close", d.goodbye(c, Errory), want)
+			}
 			wantClosed(t, events)
 			wantClosed(t, late)
 			if awaited, abandoned := onBooks(c); awaited != 0 || abandoned != 0 {
@@ -565,18 +581,165 @@ func TestStrayErrorDoesNotStopTheGoodbye(t *testing.T) {
 }
 
 // A refused close is still the end of the goodbye, on a session that has
-// failed as on any other.
+// failed as on any other: Close does not go on waiting for a "closed".
+//
+// The healthy case is a guard: it passes on the code before the session
+// could fail. The failed case does not exist there.
 func TestRefusedCloseEndsTheGoodbye(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		name := "healthy session"
+		if failed {
+			name = "failed session"
+		}
+		t.Run(name, func(t *testing.T) {
+			d := newDrivenServer(t)
+			c := d.connect()
+			ctx, cancel := context.WithTimeout(context.Background(), drivenWait)
+			defer cancel()
+
+			// far longer than this test lets Close take
+			defer func(orig time.Duration) { closeTimeout = orig }(closeTimeout)
+			closeTimeout = time.Minute
+
+			want := "rendezvous server error: no mailbox to close"
+			if failed {
+				d.send(map[string]interface{}{"type": "error", "error": "enough"})
+				d.processed(c)
+				// the failure of the session comes before the refusal
+				want = "rendezvous server error: enough"
+			}
+
+			closing := async(func() error { return c.Close(ctx, Happy) })
+			closeCmd := d.expect("close")
+			d.ack(closeCmd)
+			waitAwaiting(t, c, "closed")
+			d.refuse(closeCmd, "no mailbox to close")
+			wantErr(t, "Close", result(t, "Close", closing), want)
+		})
+	}
+}
+
+// The protocol does not say that a command's ack comes before its reply.
+// A reply that comes first is the command's all the same; the code before
+// this kept everything it was sent and so took it too.
+func TestReplyBeforeItsAckIsAccepted(t *testing.T) {
 	d := newDrivenServer(t)
 	c := d.connect()
 	ctx, cancel := context.WithTimeout(context.Background(), drivenWait)
 	defer cancel()
 
+	listed := make(chan []string, 1)
+	done := async(func() error {
+		nameplates, err := c.ListNameplates(ctx)
+		listed <- nameplates
+		return err
+	})
+	listCmd := d.expect("list")
+	waitAwaiting(t, c, "")
+	d.send(map[string]interface{}{"type": "nameplates", "nameplates": []interface{}{map[string]string{"id": "7"}}})
+	d.processed(c)
+	d.ack(listCmd)
+	if err := result(t, "the list", done); err != nil {
+		t.Fatalf("the list whose reply came before its ack returned %v", err)
+	}
+	if got := <-listed; !reflect.DeepEqual(got, []string{"7"}) {
+		t.Fatalf("the list returned %v, want [7]", got)
+	}
+
 	closing := async(func() error { return c.Close(ctx, Happy) })
 	closeCmd := d.expect("close")
+	waitAwaiting(t, c, "")
+	d.send(map[string]interface{}{"type": "closed"})
 	d.ack(closeCmd)
-	d.refuse(closeCmd, "no mailbox to close")
-	wantErr(t, "Close", result(t, "Close", closing), "rendezvous server error: no mailbox to close")
+	if err := result(t, "Close", closing); err != nil {
+		t.Fatalf("the close whose reply came before its ack returned %v", err)
+	}
+}
+
+// An ack that names no command of ours, or none at all, while a command is
+// waiting for its ack fails that command at once, as it always did, and does
+// so whether or not the command's own ack follows: which of the two the
+// caller happened to see first must not decide it. The command after it is
+// not affected.
+func TestWrongAckFailsTheWaitingCommand(t *testing.T) {
+	for name, wrong := range map[string]map[string]interface{}{
+		"unknown id": {"type": "ack", "id": "zzzz"},
+		"empty id":   {"type": "ack", "id": ""},
+		"no id":      {"type": "ack"},
+	} {
+		for _, kind := range []string{"add", "list"} {
+			t.Run(name+"/"+kind, func(t *testing.T) {
+				d := newDrivenServer(t)
+				c := d.connect()
+				ctx, cancel := context.WithTimeout(context.Background(), drivenWait)
+				defer cancel()
+
+				call := func() error {
+					if kind == "add" {
+						return c.AddMessage(ctx, "0", "body")
+					}
+					_, err := c.ListNameplates(ctx)
+					return err
+				}
+				answer := func(cmd map[string]interface{}) {
+					d.ack(cmd)
+					if kind == "list" {
+						d.send(map[string]interface{}{"type": "nameplates", "nameplates": []interface{}{}})
+					}
+				}
+
+				done := async(call)
+				cmd := d.expect(kind)
+				waitAwaiting(t, c, "")
+				// the wrong ack, and the right one and the reply
+				// straight behind it
+				d.send(wrong)
+				answer(cmd)
+				err := result(t, "the "+kind, done)
+				if err == nil || !strings.Contains(err.Error(), "ack for different message") {
+					t.Fatalf("the %s that was sent a wrong ack returned %v", kind, err)
+				}
+				if ctx.Err() != nil {
+					t.Fatal("the command waited for its context")
+				}
+
+				d.processed(c)
+				done = async(call)
+				answer(d.expect(kind))
+				if err := result(t, "the next "+kind, done); err != nil {
+					t.Fatalf("the %s after it returned %v", kind, err)
+				}
+				if awaited, abandoned := onBooks(c); awaited != 0 || abandoned != 0 {
+					t.Fatalf("the client has %d awaited and %d abandoned commands on its books, want none", awaited, abandoned)
+				}
+			})
+		}
+	}
+}
+
+// The same with everything already here when the caller looks: the wrong
+// ack, the right one and the reply. The outcome is the same.
+func TestWrongAckIsNotHiddenByWhatFollows(t *testing.T) {
+	c := NewClient("ws://unused", "side-a", "app")
+	ctx := context.Background()
+
+	for _, replyType := range []string{"", "nameplates"} {
+		w := &awaitedCmd{id: "aaaa", replyType: replyType, wake: make(chan struct{}, 1)}
+		c.pendingMsgMu.Lock()
+		c.awaited[w.id] = w
+		c.ackArrived("bbbb")
+		c.ackArrived("aaaa")
+		if replyType != "" {
+			c.replyArrived(replyType, []byte(`{"type":"nameplates","nameplates":[]}`))
+		}
+		c.pendingMsgMu.Unlock()
+
+		err := c.await(ctx, w, nil)
+		if err == nil || err.Error() != `got ack for different message: got "bbbb", sent aaaa` {
+			t.Fatalf("with reply type %q the wait for the ack returned %v", replyType, err)
+		}
+		c.stopAwaiting(w, 1)
+	}
 }
 
 // An answer that has arrived is the caller's, whatever happened straight
@@ -667,6 +830,9 @@ func TestReplyThenLossIsReportedByTheNextCall(t *testing.T) {
 // Messages from the server that nobody is waiting for are dropped. They used
 // to be kept for ever, and a reply among them was handed to the next command
 // of its kind as its answer; an ack among them made the next command fail.
+//
+// What cannot be told apart is a reply that the server sends unasked while a
+// command of its kind is on its way: that one is taken for the command's.
 func TestMessagesNobodyIsWaitingForAreDropped(t *testing.T) {
 	d := newDrivenServer(t)
 	c := d.connect()
@@ -708,25 +874,6 @@ func TestMessagesNobodyIsWaitingForAreDropped(t *testing.T) {
 	}
 	if got := <-listed; !reflect.DeepEqual(got, []string{"7"}) {
 		t.Fatalf("the list returned %v, want [7]", got)
-	}
-
-	// The repeat may come while the next command of the kind is on its
-	// way, before its ack. It is not that command's answer.
-	done = async(func() error {
-		nameplates, err := c.ListNameplates(ctx)
-		listed <- nameplates
-		return err
-	})
-	listCmd = d.expect("list")
-	waitAwaiting(t, c, "")
-	d.send(map[string]interface{}{"type": "nameplates", "nameplates": stale})
-	d.ack(listCmd)
-	d.send(map[string]interface{}{"type": "nameplates", "nameplates": []interface{}{map[string]string{"id": "8"}}})
-	if err := result(t, "the second list", done); err != nil {
-		t.Fatalf("the second list returned %v", err)
-	}
-	if got := <-listed; !reflect.DeepEqual(got, []string{"8"}) {
-		t.Fatalf("the second list returned %v, want [8]", got)
 	}
 
 	attached := async(func() error { return c.AttachMailbox(ctx, "4") })
@@ -863,6 +1010,10 @@ func TestManyRefusedAddsDoNotPileUp(t *testing.T) {
 
 // Two listeners that are given the first message from the other side at the
 // same time release the nameplate once between them.
+//
+// Whether two unguarded listeners both release it depends on how they are
+// scheduled, so without the race detector this can pass on code that has
+// the fault. With it, the unguarded field is reported.
 func TestTwoListenersReleaseTheNameplateOnce(t *testing.T) {
 	d := newDrivenServer(t)
 	c := d.connect()
@@ -889,79 +1040,12 @@ func TestTwoListenersReleaseTheNameplateOnce(t *testing.T) {
 	}
 }
 
-// A listener whose consumer is not receiving when Close is called, and that
-// had an error to deliver, leaves the error for the consumer to find. It
-// used to close the channel without it.
-func TestUnreadListenerLeavesItsErrorBehind(t *testing.T) {
-	for _, how := range []string{"session failed", "connection lost"} {
-		t.Run(how, func(t *testing.T) {
-			d := newDrivenServer(t)
-			c := d.connect()
-			ctx, cancel := context.WithTimeout(context.Background(), drivenWait)
-			defer cancel()
-
-			events := c.MsgChan(ctx)
-			// two messages that nobody takes: the listener is held up
-			// on the second
-			d.message("0", "one")
-			d.message("1", "two")
-
-			var want string
-			if how == "session failed" {
-				d.send(map[string]interface{}{"type": "error", "error": "enough"})
-				d.processed(c)
-				want = "rendezvous server error: enough"
-				wantErr(t, "Close", d.goodbye(c, Errory), want)
-			} else {
-				d.processed(c)
-				d.conn.CloseNow()
-				deadline := time.Now().Add(drivenWait)
-				for {
-					if err, _ := c.readError(); err != nil {
-						want = err.Error()
-						break
-					}
-					if time.Now().After(deadline) {
-						t.Fatal("the loss of the connection went unnoticed")
-					}
-					time.Sleep(time.Millisecond)
-				}
-				wantErr(t, "Close", c.Close(ctx, Errory), want)
-			}
-
-			// The consumer comes back after Close. It may find one of
-			// the messages first; it must find the error.
-			sawError := false
-			for i := 0; i < 4 && !sawError; i++ {
-				select {
-				case ev, ok := <-events:
-					if !ok {
-						t.Fatal("the channel was closed without the error")
-					}
-					if ev.Error != nil {
-						if ev.Error.Error() != want {
-							t.Fatalf("the consumer found the error %v, want %q", ev.Error, want)
-						}
-						sawError = true
-					}
-				case <-time.After(drivenWait):
-					t.Fatal("the listener was not let go by Close")
-				}
-			}
-			if !sawError {
-				t.Fatal("the consumer did not find the error")
-			}
-			wantClosed(t, events)
-		})
-	}
-}
-
 // The other side's messages are all kept, for listeners that start later,
 // so what a server can have the client keep is limited. Our own messages,
 // which the server sends back, are not kept at all.
 func TestMailboxMessagesAreLimited(t *testing.T) {
 	defer func(orig int) { maxMailboxBytes = orig }(maxMailboxBytes)
-	maxMailboxBytes = 1000
+	maxMailboxBytes = 1200
 
 	d := newDrivenServer(t)
 	c := d.connect()
@@ -984,15 +1068,27 @@ func TestMailboxMessagesAreLimited(t *testing.T) {
 	_, err := c.ListNameplates(ctx)
 	wantErr(t, "a call after the limit was reached", err, want)
 
+	// the last one is small enough to fit, and is kept
+	wantBody(t, events, strings.Repeat("d", 10))
+
+	// Messages with nothing in them count for something each, so they
+	// cannot be piled up without end either.
+	for i := 0; i < 100; i++ {
+		d.send(map[string]interface{}{"type": "message", "side": "", "phase": "", "body": ""})
+	}
+	d.send(map[string]interface{}{"type": "pong"})
+	closing := async(func() error { return c.Close(ctx, Errory) })
+	closeCmd := d.expect("close")
+	d.ack(closeCmd)
+	d.send(map[string]interface{}{"type": "closed"})
+	wantErr(t, "Close", result(t, "Close", closing), want)
+
 	c.pendingMsgMu.Lock()
 	kept, size := len(c.mailboxMsgs), c.mailboxBytes
 	c.pendingMsgMu.Unlock()
-	// the last one is small enough to fit, and is kept
-	wantBody(t, events, strings.Repeat("d", 10))
-	if kept < 2 || kept > 3 || size > maxMailboxBytes {
-		t.Fatalf("the client keeps %d messages of %d bytes in all, want those under the limit of %d", kept, size, maxMailboxBytes)
+	if kept < 3 || kept > maxMailboxBytes/mailboxMsgOverhead || size > maxMailboxBytes {
+		t.Fatalf("the client keeps %d messages counted as %d bytes in all, want no more than fit under the limit of %d", kept, size, maxMailboxBytes)
 	}
-	wantErr(t, "Close", d.goodbye(c, Errory), want)
 }
 
 // stalledReader is a source of random bytes that stops when told to.
@@ -1022,7 +1118,10 @@ func (s *stalledReader) Read(p []byte) (int, error) {
 // The id of a command is chosen from random bytes, and the source of those
 // is the caller's to replace and may take its time. While it does, the
 // client is not held up: messages are still delivered and other calls
-// answered. It used to be read with the lock held that all of those need.
+// answered.
+//
+// This is a guard. f12be2d read the random bytes with the lock held that
+// all of those need; the code before it did not, and passes this.
 func TestSlowRandomSourceHoldsUpNothingElse(t *testing.T) {
 	d := newDrivenServer(t)
 	c := d.connect()
