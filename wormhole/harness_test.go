@@ -764,11 +764,6 @@ func hRun(scn hScenario, leaks bool) *hResult {
 		res.violate("%s, called when the step was reached, had not returned %v after both sides had", scn.action, hShort+hBound)
 	}
 
-	select {
-	case <-fired:
-		res.fired = true
-	default:
-	}
 	// Each result is delivered once.
 	res.mu.Lock()
 	ch := resultCh
@@ -796,6 +791,11 @@ func hRun(scn hScenario, leaks bool) *hResult {
 		if n := relay.Live(); n > 0 && sReturned && rReturned {
 			res.violate("%d connections to the transit relay were still open %v after both sides had returned and were cancelled", n, hSettle)
 		}
+	}
+	select {
+	case <-fired:
+		res.fired = true
+	default:
 	}
 	res.trace = mb.Trace()
 	if relay != nil {
@@ -969,7 +969,7 @@ func TestHarnessMatrix(t *testing.T) {
 	if expr := os.Getenv("WORMHOLE_HARNESS_ONLY"); expr != "" {
 		only = regexp.MustCompile(expr)
 	}
-	parallel := hEnvInt("WORMHOLE_HARNESS_PARALLEL", 1)
+	parallel := hEnvInt("WORMHOLE_HARNESS_PARALLEL", 4)
 	repeat := hEnvInt("WORMHOLE_HARNESS_REPEAT", 1)
 
 	var report *os.File
@@ -1012,7 +1012,13 @@ func TestHarnessMatrix(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			hSetup(t, mode)
 			for len(group) > 0 {
-				n := parallel
+				// A chunk is run by a pool of workers. Goroutines left
+				// behind can be looked for only when nothing is running,
+				// which is after each chunk.
+				n := parallel * 16
+				if parallel == 1 {
+					n = 1
+				}
 				if n > len(group) {
 					n = len(group)
 				}
@@ -1023,19 +1029,24 @@ func TestHarnessMatrix(t *testing.T) {
 				if n == 1 {
 					results[0] = hRun(batch[0], true)
 				} else {
-					if report != nil {
-						fmt.Fprintf(report, "# batch of %d from %s\n", n, batch[0].name())
-					}
 					before := faultnet.LibraryGoroutines(nil)
+					next := make(chan int)
 					var wg sync.WaitGroup
-					for i := range batch {
+					for w := 0; w < parallel; w++ {
 						wg.Add(1)
 						go func() {
 							defer wg.Done()
-							results[i] = hRun(batch[i], false)
+							for i := range next {
+								results[i] = hRun(batch[i], false)
+							}
 						}()
 					}
+					for i := range batch {
+						next <- i
+					}
+					close(next)
 					wg.Wait()
+
 					settled := time.Now().Add(hSettle)
 					left := faultnet.LibraryGoroutines(before)
 					for len(left) > 0 && time.Now().Before(settled) {
@@ -1045,9 +1056,21 @@ func TestHarnessMatrix(t *testing.T) {
 					if len(left) > 0 {
 						// one of them left something behind: find which
 						hQuiesce(t)
+						found := false
 						for i := range batch {
+							if hKnown(batch[i].name()) != "" {
+								continue
+							}
 							again := hRun(batch[i], true)
-							results[i].violations = append(results[i].violations, again.violations...)
+							for _, v := range again.violations {
+								if strings.Contains(v, "goroutines were still running") || strings.Contains(v, "file descriptors") {
+									results[i].violations = append(results[i].violations, v)
+									found = true
+								}
+							}
+						}
+						if !found {
+							t.Errorf("%d goroutines were left by the %d scenarios from %s on, and by none of them when run alone:\n%s", len(left), len(batch), batch[0].name(), hStacks(left, 3))
 						}
 					}
 				}
@@ -1055,7 +1078,11 @@ func TestHarnessMatrix(t *testing.T) {
 				for _, res := range results {
 					name := res.scn.name()
 					if report != nil {
-						fmt.Fprintf(report, "%s\t%s\t%s\t%v\t%d\t%q\n", name, res.send, res.recv, res.took.Round(time.Millisecond), len(res.violations), res.notes)
+						first := ""
+						if len(res.violations) > 0 {
+							first, _, _ = strings.Cut(res.violations[0], "\n")
+						}
+						fmt.Fprintf(report, "%s\t%s\t%s\t%v\t%d\t%s\t%q\n", name, res.send, res.recv, res.took.Round(time.Millisecond), len(res.violations), first, res.notes)
 					}
 					if len(res.violations) > 0 {
 						failed++
