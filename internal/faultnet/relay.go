@@ -46,6 +46,8 @@ type Relay struct {
 }
 
 type relayConn struct {
+	// seq is the connection's place in the order they were accepted.
+	seq     int
 	conn    net.Conn
 	br      *bufio.Reader
 	tag     string
@@ -131,11 +133,12 @@ func (r *Relay) run() {
 		r.mu.Lock()
 		r.conns[conn] = true
 		r.ever++
+		seq := r.ever
 		r.wg.Add(1)
 		r.mu.Unlock()
 		go func() {
 			defer r.wg.Done()
-			r.handle(conn)
+			r.handle(conn, seq)
 			conn.Close()
 			r.mu.Lock()
 			delete(r.conns, conn)
@@ -149,7 +152,7 @@ func discard(conn io.Reader) {
 	io.Copy(io.Discard, conn)
 }
 
-func (r *Relay) handle(conn net.Conn) {
+func (r *Relay) handle(conn net.Conn, seq int) {
 	br := bufio.NewReader(conn)
 	line, err := readUntil(br, "\n", 256)
 	if err != nil {
@@ -162,7 +165,7 @@ func (r *Relay) handle(conn net.Conn) {
 	}
 	token := fields[2]
 
-	rc := &relayConn{conn: conn, br: br, paired: make(chan struct{})}
+	rc := &relayConn{seq: seq, conn: conn, br: br, paired: make(chan struct{})}
 
 	r.mu.Lock()
 	first := r.waiting[token]
@@ -171,12 +174,18 @@ func (r *Relay) handle(conn net.Conn) {
 		r.waiting[token] = rc
 	} else {
 		rc.tag = "r"
+		if first.seq > seq {
+			// This one connected first, and its request was read
+			// second: on a busy machine the two can change places.
+			rc.tag, first.tag = "s", "r"
+		}
 		delete(r.waiting, token)
 	}
+	tag := rc.tag
 	r.mu.Unlock()
 
 	fault := None
-	if rule := r.hit(rc.tag, "relay-request"); rule != nil {
+	if rule := r.hit(tag, "relay-request"); rule != nil {
 		if rule.Hook != nil {
 			rule.Hook()
 		}

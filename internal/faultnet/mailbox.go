@@ -139,6 +139,8 @@ type MailboxConn struct {
 type outItem struct {
 	step string
 	msg  map[string]interface{}
+	// cmd is the command that msg answers, if it answers one.
+	cmd map[string]interface{}
 }
 
 var upgrader = websocket.Upgrader{ReadBufferSize: 4096, WriteBufferSize: 4096}
@@ -213,8 +215,13 @@ func (c *MailboxConn) stall() {
 
 // emit queues a message for the client. It does not block.
 func (c *MailboxConn) emit(step string, msg map[string]interface{}) {
+	c.answer(step, msg, nil)
+}
+
+// answer queues a message that answers cmd.
+func (c *MailboxConn) answer(step string, msg, cmd map[string]interface{}) {
 	select {
-	case c.out <- outItem{step, msg}:
+	case c.out <- outItem{step, msg, cmd}:
 	case <-c.dead:
 	default:
 		// the client is not reading and the queue is full
@@ -262,7 +269,7 @@ func (c *MailboxConn) onCommand(cmd map[string]interface{}) bool {
 		time.Sleep(m.DelayBy)
 	case Refuse, RefuseWrongOrig, RefuseNoOrig:
 		// The server acks a command before it refuses it.
-		c.emit("s2c:ack:"+suffix, map[string]interface{}{"type": "ack", "id": cmd["id"]})
+		c.answer("s2c:ack:"+suffix, map[string]interface{}{"type": "ack", "id": cmd["id"]}, cmd)
 		c.emit("s2c:error", refusal(fault, cmd))
 		return true
 	case Dup:
@@ -298,16 +305,16 @@ func (m *Mailbox) process(c *MailboxConn, cmd map[string]interface{}, suffix str
 	defer m.mu.Unlock()
 
 	ack := func() {
-		c.emit("s2c:ack:"+suffix, map[string]interface{}{"type": "ack", "id": cmd["id"]})
+		c.answer("s2c:ack:"+suffix, map[string]interface{}{"type": "ack", "id": cmd["id"]}, cmd)
 	}
 	reply := func(msg map[string]interface{}) {
 		step := "s2c:" + str(msg["type"])
 		if replyFirst {
-			c.emit(step, msg)
+			c.answer(step, msg, cmd)
 			ack()
 		} else {
 			ack()
-			c.emit(step, msg)
+			c.answer(step, msg, cmd)
 		}
 	}
 	refuse := func(reason string) {
@@ -526,10 +533,15 @@ func (c *MailboxConn) deliver(item outItem) (hold bool) {
 		c.write(map[string]interface{}{"type": "faultnet-unknown", "id": "0000", "detail": []int{1, 2, 3}})
 		c.write(msg)
 	case Refuse, RefuseWrongOrig, RefuseNoOrig:
-		m.mu.Lock()
-		last := c.lastCmd
-		m.mu.Unlock()
-		c.write(refusal(fault, last))
+		// in place of an answer, the refusal of the command it answers;
+		// in place of anything else, of the last command there was
+		quoted := item.cmd
+		if quoted == nil {
+			m.mu.Lock()
+			quoted = c.lastCmd
+			m.mu.Unlock()
+		}
+		c.write(refusal(fault, quoted))
 	case WrongAckID:
 		altered := make(map[string]interface{}, len(msg))
 		for k, v := range msg {
