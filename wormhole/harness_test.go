@@ -44,17 +44,23 @@ import (
 	"github.com/psanford/wormhole-william/internal/faultnet"
 )
 
+// hSlow multiplies the time limits below. On a machine that is busy with
+// other things a transfer can take seconds, and the limits are then too
+// short to tell a slow run from a broken one: set WORMHOLE_HARNESS_SLOW=3.
+var hSlow = time.Duration(hEnvInt("WORMHOLE_HARNESS_SLOW", 1))
+
 // The time limits of a harness run.
-const (
-	// hDeadline is the deadline of each side's context.
-	hDeadline = 3 * time.Second
+var (
+	// hDeadline is the deadline of each side's context. It is four times
+	// as long when the fault is a frame of 16 MiB.
+	hDeadline = 3 * time.Second * hSlow
 	// hBound is how soon after its context has ended, by deadline or by
 	// cancellation, every call on a side must have returned.
-	hBound = 1 * time.Second
+	hBound = 1 * time.Second * hSlow
 	// hLinger is how long one side is left to finish by itself after the
 	// other has finished, before the harness cancels it, as a user who
 	// has seen one end fail would.
-	hLinger = 300 * time.Millisecond
+	hLinger = 300 * time.Millisecond * hSlow
 	// hShort replaces the library's ten second limits: the goodbye, the
 	// rendezvous Close, the grace after a cancel, and a write whose
 	// caller has gone.
@@ -63,7 +69,7 @@ const (
 	// contexts are cancelled every connection must be closed and every
 	// goroutine gone. It is the three limits above that can follow one
 	// another, and some slack.
-	hSettle = 3*hShort + 2*time.Second
+	hSettle = 3*hShort + 2*time.Second*hSlow
 )
 
 func hEnvInt(name string, def int) int {
@@ -509,6 +515,10 @@ func hRun(scn hScenario, leaks bool) *hResult {
 		relayAddr = relay.Addr()
 	}
 
+	hDeadline := hDeadline
+	if scn.fault == faultnet.Oversize {
+		hDeadline *= 4
+	}
 	sctx, scancel := context.WithTimeout(context.Background(), hDeadline)
 	rctx, rcancel := context.WithTimeout(context.Background(), hDeadline)
 	defer scancel()

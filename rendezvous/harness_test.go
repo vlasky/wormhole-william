@@ -36,7 +36,8 @@ import (
 
 const (
 	// rvDeadline is the deadline of the context every call but Close is
-	// made under.
+	// made under. It is four times as long when the fault is a frame of
+	// 16 MiB.
 	rvDeadline = 2 * time.Second
 	// rvBound is how soon after that context has ended a call made under
 	// it must have returned, and how much longer than closeTimeout Close
@@ -205,6 +206,11 @@ func rvRun(scn rvScenario) *rvResult {
 	before := faultnet.LibraryGoroutines(nil)
 	fdsBefore := faultnet.OpenFDs()
 
+	rvDeadline := rvDeadline
+	if scn.fault == faultnet.Oversize {
+		// 16 MiB take a while to send and to refuse
+		rvDeadline *= 4
+	}
 	m := faultnet.NewMailbox()
 	ctxs := make(map[string]context.Context)
 	cancels := make(map[string]context.CancelFunc)
