@@ -84,6 +84,9 @@ func rvHasReply(step string) bool {
 	}
 	return false
 }
+func rvAnswersCommand(step string) bool {
+	return step != "s2c:welcome" && !strings.HasPrefix(step, "s2c:msg:") && !strings.HasPrefix(step, "s2c:echo:")
+}
 func rvClosing(step string) bool {
 	return step == "c2s:close" || step == "s2c:ack:close" || step == "s2c:closed"
 }
@@ -102,9 +105,11 @@ var rvFaults = []struct {
 	{faultnet.Truncate, rvS2C},
 	{faultnet.Oversize, rvS2C},
 	{faultnet.Unknown, rvS2C},
-	{faultnet.Refuse, func(string) bool { return true }},
-	{faultnet.RefuseWrongOrig, func(string) bool { return true }},
-	{faultnet.RefuseNoOrig, func(string) bool { return true }},
+	// A refusal comes in answer to a command: when it comes, or in place
+	// of its ack or its reply.
+	{faultnet.Refuse, rvAnswersCommand},
+	{faultnet.RefuseWrongOrig, rvAnswersCommand},
+	{faultnet.RefuseNoOrig, rvAnswersCommand},
 	{faultnet.WrongAckID, func(step string) bool { return strings.HasPrefix(step, "s2c:ack:") }},
 }
 

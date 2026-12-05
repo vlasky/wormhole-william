@@ -43,8 +43,9 @@ func hFloodCount(def int) int {
 // messages in front of it.
 func hFloodLimit(count int) time.Duration {
 	// Under the race detector, reading a thousand messages and dropping
-	// them takes about 170ms; a peer's message is a round trip each.
-	return 10*time.Second + time.Duration(count/1000)*time.Second
+	// them takes about 170ms; a peer's message is a round trip each, one
+	// to three milliseconds on a busy machine.
+	return 10*time.Second + time.Duration(count/1000)*5*time.Second
 }
 
 // A sender that sends 100,000 records with nothing in them, and then the

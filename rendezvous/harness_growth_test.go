@@ -34,16 +34,6 @@ var rvFloods = []struct {
 // without bound. They are skipped unless WORMHOLE_HARNESS_KNOWN is set.
 var rvKnownFloods = map[string]string{}
 
-func init() {
-	const kept = "a message from the server that answers no request is kept for ever, and every request that waits looks through all of them each time one more arrives: memory grows with the flood and the wait with its square"
-	for _, name := range []string{"welcome", "ack", "allocated", "claimed", "released", "closed", "nameplates", "pong", "unknown"} {
-		rvKnownFloods[name] = kept
-	}
-	const mailbox = "every mailbox message is kept for the life of the client, the client's own and the ones already handed on included: memory grows with the flood"
-	rvKnownFloods["message-other-side"] = mailbox
-	rvKnownFloods["message-own-side"] = mailbox
-}
-
 // The limits a flood must stay within.
 const (
 	// rvFloodHeap is how much more memory the client may hold after the
@@ -57,6 +47,10 @@ const (
 	// seconds besides. Under the race detector, reading a thousand
 	// messages and dropping them takes about 150ms.
 	rvFloodWait = 500 * time.Millisecond
+	// rvFloodMailbox is how much memory the mailbox messages of a flood
+	// may take: they are kept, by design, for a later MsgChan to replay,
+	// up to a limit of 64 MiB.
+	rvFloodMailbox = 80 << 20
 )
 
 func rvHeap() int64 {
@@ -144,7 +138,18 @@ func TestHarnessUnsolicitedFlood(t *testing.T) {
 				count, flood.name, waited.Round(time.Millisecond), floodErr, (heapAfter-heapBefore)>>10,
 				callBefore.Round(time.Microsecond), callAfter.Round(time.Microsecond), laterErr, closeTook.Round(time.Millisecond), closeErr, delivered)
 
-			if grew := heapAfter - heapBefore; grew > 1<<20+int64(count)*rvFloodHeap {
+			heapLimit := 1<<20 + int64(count)*rvFloodHeap
+			if flood.name == "message-other-side" {
+				heapLimit = rvFloodMailbox
+			}
+			if flood.name == "nameplates" {
+				// The first of the flood is the answer to the request it
+				// came in front of: a reply does not say which request it
+				// answers. The rest is then in front of the next request.
+				waited += callAfter
+				callAfter = 0
+			}
+			if grew := heapAfter - heapBefore; grew > heapLimit {
 				t.Errorf("the client held %d KiB more after %d unsolicited %s messages: %d bytes each", grew>>10, count, flood.name, grew/int64(count))
 			}
 			if laterErr == nil && callAfter > rvFloodCall {
