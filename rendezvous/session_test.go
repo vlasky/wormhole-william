@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -106,7 +107,12 @@ func (d *drivenServer) send(v interface{}) {
 	d.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), drivenWait)
 	defer cancel()
-	if err := wsjson.Write(ctx, d.conn, v); err != nil {
+	// The library reports a connection that the client closed during the
+	// write even when the message went out, as it does when the message
+	// is the one that the client was waiting for to close. That is not a
+	// failure of the test; if the message did not arrive, what the test
+	// expects next will not happen.
+	if err := wsjson.Write(ctx, d.conn, v); err != nil && !errors.Is(err, net.ErrClosed) {
 		d.t.Fatalf("server write: %v", err)
 	}
 }

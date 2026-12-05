@@ -627,7 +627,7 @@ func TestAcceptKeepsARelayConnectionThatWasPairedEarly(t *testing.T) {
 	}
 	defer l.Close()
 
-	for i := 0; i < 300; i++ {
+	for i := 0; i < lessUnderRace(300, 60); i++ {
 		transport := newFileTransport(make([]byte, 32), "test-app", l.Addr().String())
 
 		peerDone := make(chan error, 1)

@@ -102,8 +102,15 @@ func waitBlockedIn(t *testing.T, fn string, n int) {
 	deadline := time.Now().Add(10 * time.Second)
 	buf := make([]byte, 1<<20)
 	for {
+		// all of it: a dump that is cut short may leave out the
+		// goroutines looked for
+		size := runtime.Stack(buf, true)
+		for size == len(buf) {
+			buf = make([]byte, 2*len(buf))
+			size = runtime.Stack(buf, true)
+		}
 		found := 0
-		for _, stack := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+		for _, stack := range strings.Split(string(buf[:size]), "\n\n") {
 			state, _, _ := strings.Cut(stack, "\n")
 			blocked := false
 			for _, waiting := range []string{"[select", "[chan send", "[chan receive", "[IO wait"} {
@@ -625,11 +632,11 @@ func TestReadRejectAndCancelTogetherOnRealOffers(t *testing.T) {
 	content := bytes.Repeat([]byte("x"), 50000)
 
 	for i := 0; i < 24; i++ {
-		if raceEnabled && i < 16 && i%8 != 3 && i%8 != 4 {
+		if raceEnabled && (i < 16 && i%8 != 3 && i%8 != 4 || i >= 16 && i%2 == 1) {
 			// With the race detector, which makes each transfer
-			// several times as slow, two of the combinations
-			// without a cancellation and all eight with one. All 24
-			// are run without it.
+			// several times as slow, a few of the combinations: two
+			// without a cancellation and four with one. All 24 are
+			// run without it.
 			continue
 		}
 		kind := []string{"file", "directory"}[i%2]

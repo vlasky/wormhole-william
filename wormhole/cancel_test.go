@@ -21,7 +21,7 @@ func TestSendReportsCancelWhileWaitingForAnswer(t *testing.T) {
 	testDisableLocalListener = true
 	defer func() { testDisableLocalListener = false }()
 
-	for i := 0; i < 10; i++ {
+	for i := 0; i < lessUnderRace(10, 3); i++ {
 		rs := rendezvousservertest.NewServer()
 		relayServer := newTestRelayServer()
 
@@ -63,7 +63,7 @@ func TestReceiveReportsCancelWhileWaitingForPeer(t *testing.T) {
 	rs := rendezvousservertest.NewServer()
 	defer rs.Close()
 
-	for i := 0; i < 20; i++ {
+	for i := 0; i < lessUnderRace(20, 5); i++ {
 		// A nameplate is allocated by a sender that then never proceeds.
 		holder := rendezvous.NewClient(rs.WebSocketURL(), crypto.RandSideID(), WormholeCLIAppID)
 		if _, err := holder.Connect(context.Background()); err != nil {

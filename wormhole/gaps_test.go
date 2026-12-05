@@ -646,7 +646,7 @@ func TestAcceptLeavesNothingBehindWhenRelayFailsAsItIsCancelled(t *testing.T) {
 	defer func() { nonLocalhostAddresses = orig }()
 
 	before := libraryGoroutines(nil)
-	for i := 0; i < 100; i++ {
+	for i := 0; i < lessUnderRace(100, 30); i++ {
 		l := listenLoopback(t)
 		hangUp := make(chan struct{})
 		go func() {
