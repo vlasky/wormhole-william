@@ -159,7 +159,8 @@ var hKnownFloods = map[string]string{}
 // faster than the number of messages. By default that number is 3000; with
 // WORMHOLE_HARNESS_FULL it is 100,000.
 func TestHarnessServerFlood(t *testing.T) {
-	hSetup(t, "relay")
+	// A text goes over the mailbox alone: no relay is needed, and none of
+	// the library's time limits has to be changed for this.
 	count := hFloodCount(3000)
 
 	for _, flood := range hFloods {
@@ -223,7 +224,8 @@ func TestHarnessServerFlood(t *testing.T) {
 // great many messages that mean nothing, properly sealed, before its
 // offer. They are to be ignored, and the offer received.
 func TestHarnessPeerFlood(t *testing.T) {
-	hSetup(t, "relay")
+	// A text goes over the mailbox alone: no relay is needed, and none of
+	// the library's time limits has to be changed for this.
 	count := hFloodCount(2000)
 	if count > 20000 {
 		// each is a round trip to the server for the sender, a third of
