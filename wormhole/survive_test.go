@@ -18,7 +18,8 @@ import (
 // survivalPoint is a point in a transfer after which a side no longer needs
 // the rendezvous server: what sets a fault off there for the sender and for
 // the receiver. during marks the point that the test sets off itself, when
-// half of the data has been sent.
+// half of the data has been sent, which is tried for the sender alone: see
+// TestTransferSurvivesTheRendezvousServer.
 type survivalPoint struct {
 	name     string
 	sender   sessionFault
@@ -146,15 +147,12 @@ func runSurvival(t *testing.T, rsURL, relayAddr, kind, who string, point surviva
 		t.Fatal("the sender reported nothing")
 	}
 
-	// The fault did happen, on each side it was meant for, unless that
-	// side had finished with the server before the point was reached.
+	// The fault did happen, on each side it was meant for.
 	for _, proxy := range proxies {
 		select {
 		case <-proxy.fired:
 		case <-time.After(5 * time.Second):
-			if !point.during {
-				t.Fatal("the transfer ended without the session having been made to fail")
-			}
+			t.Fatal("the transfer ended without the session having been made to fail")
 		}
 	}
 }
@@ -168,10 +166,19 @@ func runSurvival(t *testing.T, rsURL, relayAddr, kind, who string, point surviva
 // data; and at the goodbye to the server. The receiver gets exactly what
 // was sent, and both sides report success.
 //
+// Half way through the data the fault is tried for the sender alone. The
+// receiver says goodbye to the server as soon as the transit connection is
+// made, and its first Read takes no data before the connection to the
+// server is closed. So the receiver has no session left while it reads. A
+// fault set off when the sender had sent half used to reach the receiver
+// either in the middle of that goodbye, which is the third point, or, in
+// about one run in three here, after its connection was closed, where it
+// did nothing and the case passed all the same.
+//
 // e55f569 stopped the transit connection being made when the session ended
 // for any reason, so that a transfer which only needed a moment more was
-// given up. The cases at the other two points are guards: they pass on
-// that code too, and on the code before the session could fail.
+// given up. The whole test is a guard: every case passes on the code before
+// the session could fail, and those at the other two points on e55f569 too.
 func TestTransferSurvivesTheRendezvousServer(t *testing.T) {
 	rs := rendezvousservertest.NewServer()
 	defer rs.Close()
@@ -221,7 +228,11 @@ func TestTransferSurvivesTheRendezvousServer(t *testing.T) {
 		}
 		for _, kind := range []string{"file", "directory"} {
 			for _, point := range points {
-				for _, who := range []string{"sender", "receiver", "both"} {
+				whos := []string{"sender", "receiver", "both"}
+				if point.during {
+					whos = []string{"sender"}
+				}
+				for _, who := range whos {
 					for _, how := range []string{faultLost, faultStrayError, faultJunkMessage} {
 						if how != faultLost && kind == "directory" {
 							// The loss of the connection is tried
@@ -230,13 +241,13 @@ func TestTransferSurvivesTheRendezvousServer(t *testing.T) {
 							// file.
 							continue
 						}
-						if raceEnabled && (who != "both" || kind == "directory" || how != faultLost && point.name != "after the answer") {
+						if raceEnabled && (who != "both" && !point.during || kind == "directory" || how != faultLost && point.name != "after the answer") {
 							// With the race detector, which makes each
 							// transfer several times as slow: a file,
-							// on both sides at once, and the faults
-							// other than a lost connection at the point
-							// where they matter. The rest is run
-							// without it.
+							// on both sides at once where both can
+							// fail, and the faults other than a lost
+							// connection at the point where they
+							// matter. The rest is run without it.
 							continue
 						}
 						name := fmt.Sprintf("%s/%s/%s/%s/%s", transit, kind, point.name, who, how)

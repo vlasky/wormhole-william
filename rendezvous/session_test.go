@@ -785,6 +785,10 @@ func TestReplyBeforeItsAckIsAccepted(t *testing.T) {
 // so whether or not the command's own ack follows: which of the two the
 // caller happened to see first must not decide it. The command after it is
 // not affected.
+//
+// But for the look at the client's books at the end this is a guard: what
+// the callers are told is the same on the code before the session could
+// fail.
 func TestWrongAckFailsTheWaitingCommand(t *testing.T) {
 	for name, wrong := range map[string]map[string]interface{}{
 		"unknown id": {"type": "ack", "id": "zzzz"},
@@ -1027,6 +1031,10 @@ func TestMessagesNobodyIsWaitingForAreDropped(t *testing.T) {
 // is waiting on, does not fail the session, and what the next command of the
 // kind is told is its own answer. The refusal is known by the id it quotes:
 // it need not say what kind of command that was.
+//
+// But for the looks at the client's books and at the session not having
+// failed, this is a guard: what the callers are told is the same on the code
+// before the session could fail.
 func TestRefusalGoesToItsCommandOnly(t *testing.T) {
 	for _, quote := range []string{"whole command", "id alone"} {
 		t.Run(quote, func(t *testing.T) {

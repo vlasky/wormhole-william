@@ -324,6 +324,21 @@ func (p *faultProxy) waitSeen(t *testing.T, what string) {
 	}
 }
 
+// waitFailureKnown returns once the rendezvous client has learnt that its
+// session has failed or that its connection is lost, from which moment every
+// call on it says so. It listens to the mailbox, whose events the client
+// repeats to each listener from the first, the failure in its place among
+// them; nothing is sent to the server.
+func waitFailureKnown(ctx context.Context, rc *rendezvous.Client) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	for ev := range rc.MsgChan(ctx) {
+		if ev.Error != nil {
+			return
+		}
+	}
+}
+
 // goodbye waits for the side's close, and returns it and how many messages
 // the side sent for the other side between the failure and the close.
 func (p *faultProxy) goodbye(t *testing.T) (closeCmd map[string]interface{}, notices int) {
@@ -507,11 +522,7 @@ func runSessionFailure(t *testing.T, failing, kind, how string, tc sessionFailur
 			}
 			if failing == "receiver" && msg.Type != TransferText && (tc.then == thenRead || tc.then == thenReject) {
 				<-proxy.fired
-				for {
-					if _, err := rc.ListNameplates(recvCtx); err != nil {
-						break
-					}
-				}
+				waitFailureKnown(recvCtx, rc)
 			}
 			if msg.Type != TransferText && (tc.then == thenReject || tc.then == rejectFirst) {
 				received <- sessionOutcome{err: msg.Reject()}
@@ -672,6 +683,10 @@ func runSessionFailures(t *testing.T, failing string, cases []sessionFailureCase
 //
 // Once the receiver has accepted, the session no longer matters to the
 // transfer: see TestTransferSurvivesTheRendezvousServer.
+//
+// The cases in which the connection is lost are guards: they pass on the
+// code before the session could fail, which reported a lost connection in
+// every phase already.
 func TestSenderReportsASessionFailureInEveryPhase(t *testing.T) {
 	const senderGone = "TransferError: sender could not complete the transfer"
 	runSessionFailures(t, "sender", []sessionFailureCase{
@@ -768,7 +783,8 @@ func TestSenderReportsASessionFailureInEveryPhase(t *testing.T) {
 // session could fail. A receiver of a text message whose answer the server
 // refuses has the text; the sender then waits. And a receiver whose
 // rejection of an offer was delivered has done what Reject is for, whatever
-// the server says next.
+// the server says next. The cases in which the connection is lost while the
+// receiver waits for the sender are guards in the same way.
 func TestReceiverReportsASessionFailureInEveryPhase(t *testing.T) {
 	const receiverGone = "TransferError: receiver could not complete the transfer"
 	const rejected = "TransferError: transfer rejected"
@@ -978,6 +994,11 @@ func TestOtherSideIsToldOfAnErrorOnce(t *testing.T) {
 // A server that is not a rendezvous server, or stops being one, is reported
 // at once: nothing waits out a time limit for an answer that such a server
 // will not give. Closing the session used to wait ten seconds for it.
+//
+// This is a guard against 42fd6a6, where that wait was: it passes on the
+// code before the session could fail, which stopped reading at the first
+// such message. For a server that stops making sense only at the close see
+// TestServerThatStopsMakingSenseAtTheCloseHoldsUpNothing.
 func TestServerThatDoesNotSpeakTheProtocolIsReportedPromptly(t *testing.T) {
 	junk := []byte(notTheProtocol)
 	servers := map[string]func(ctx context.Context, ws *websocket.Conn){
