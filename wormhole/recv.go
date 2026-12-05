@@ -10,6 +10,7 @@ import (
 	"hash"
 	"io"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/psanford/wormhole-william/internal/crypto"
@@ -288,14 +289,19 @@ func (c *Client) Receive(ctx context.Context, code string) (fr *IncomingMessage,
 
 		// Cancelling the caller's context closes the connection, which is
 		// what interrupts a Read that is waiting on a stalled sender.
-		fr.stopCloseOnCancel = context.AfterFunc(connectCtx, func() {
+		stopCloseOnCancel := context.AfterFunc(connectCtx, func() {
 			conn.Close()
 		})
 
 		cryptor := newTransportCryptor(conn, transitKey, "transit_record_sender_key", "transit_record_receiver_key")
 
+		// A Read that finds the context cancelled closes the connection
+		// without waiting for this one, so it may look at the same time.
+		fr.mu.Lock()
+		fr.stopCloseOnCancel = stopCloseOnCancel
 		fr.cryptor = cryptor
 		fr.sha256 = sha256.New()
+		fr.mu.Unlock()
 		return nil
 	}
 
@@ -357,10 +363,26 @@ type IncomingMessage struct {
 
 	textReader io.Reader
 
+	// reading is held by the one Read that is at work: Read may be called
+	// from several goroutines, and the others wait for it. It is a channel
+	// and not a mutex so that the wait ends when the context is cancelled,
+	// whatever the Read that holds it is doing. It is made on first use,
+	// under mu.
+	reading chan struct{}
+
+	// mu guards transferInitialized and readErr, which decide whether a
+	// Read or a Reject gets the transfer, and writes to cryptor, sha256 and
+	// stopCloseOnCancel. It is never held across anything that waits: not
+	// while the transfer is set up, rejected or read from.
+	mu sync.Mutex
+
 	transferInitialized bool
 	initializeTransfer  func() error
 	rejectTransfer      func() error
 
+	// cryptor and sha256 are set, under mu, by the Read that sets up the
+	// transfer, and used by the Read that holds reading. Anything else
+	// reads cryptor under mu.
 	cryptor   *transportCryptor
 	buf       []byte
 	readCount int64
@@ -377,6 +399,7 @@ type IncomingMessage struct {
 	claimed     atomic.Bool
 	stopAbandon func() bool
 
+	// readErr is what every later Read returns. Guarded by mu.
 	readErr error
 
 	ctx context.Context
@@ -386,18 +409,32 @@ type IncomingMessage struct {
 	stopCloseOnCancel func() bool
 }
 
-// Read the decrypted contents sent to this client.
-func (f *IncomingMessage) Read(p []byte) (int, error) {
-	if f.readErr != nil {
-		return 0, f.readErr
-	}
+// errTransferRejected is what Read returns once Reject has been called.
+var errTransferRejected = errors.New("the transfer was rejected")
 
+// Read the decrypted contents sent to this client.
+//
+// Read and Reject may be called from several goroutines. Reads take turns,
+// and one that is waiting for its turn, or for the sender, returns when the
+// context passed to Receive is cancelled.
+func (f *IncomingMessage) Read(p []byte) (int, error) {
 	switch f.Type {
 	case TransferText:
+		if err := f.beginRead(); err != nil {
+			return 0, err
+		}
+		defer f.endRead()
 		return f.readText(p)
 	case TransferFile, TransferDirectory:
+		if err := f.beginRead(); err != nil {
+			return 0, err
+		}
+		defer f.endRead()
 		return f.readCrypt(p)
 	default:
+		if err := f.getReadErr(); err != nil {
+			return 0, err
+		}
 		return 0, fmt.Errorf("unknown Receiver type %d", f.Type)
 	}
 }
@@ -416,17 +453,23 @@ func (f *IncomingMessage) Reject() error {
 		return errors.New("can only reject File and Directory transfers")
 	}
 
+	f.mu.Lock()
 	if f.readErr != nil {
-		return f.readErr
+		err := f.readErr
+		f.mu.Unlock()
+		return err
 	}
 
 	if f.transferInitialized {
+		f.mu.Unlock()
 		return errors.New("cannot Reject after calls to Read")
 	}
 
 	f.transferInitialized = true
-	// A Read after this has nothing to read from.
-	f.readErr = errors.New("the transfer was rejected")
+	// A Read after this has nothing to read from. It is recorded before
+	// the sender is told, so that a Read made meanwhile gets it too.
+	f.readErr = errTransferRejected
+	f.mu.Unlock()
 
 	if !f.claim() {
 		// The context was cancelled first, and the sender has been told
@@ -449,19 +492,112 @@ func (f *IncomingMessage) claim() bool {
 	return true
 }
 
-func (f *IncomingMessage) readCrypt(p []byte) (int, error) {
-	if f.readErr != nil {
-		return 0, f.readErr
+// getReadErr returns the error that ended the transfer, if it has ended.
+func (f *IncomingMessage) getReadErr() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.readErr
+}
+
+// setReadErr records the error that every later Read will return.
+func (f *IncomingMessage) setReadErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.readErr = err
+}
+
+// beginRead waits for the caller's turn to read, which endRead gives up. It
+// returns an error, without the turn, if the transfer has ended or the
+// context is cancelled, before or during the wait. It does not wait for a
+// Read that is held up by the sender: after a cancellation every Read
+// returns, in whatever order they were made.
+func (f *IncomingMessage) beginRead() error {
+	f.mu.Lock()
+	if f.reading == nil {
+		f.reading = make(chan struct{}, 1)
+	}
+	reading := f.reading
+	f.mu.Unlock()
+
+	if err := f.endedOrCancelled(); err != nil {
+		return err
 	}
 
-	if err := f.ctx.Err(); err != nil {
-		f.readErr = err
-		f.endTransit()
+	var cancelled <-chan struct{}
+	if f.ctx != nil {
+		cancelled = f.ctx.Done()
+	}
+	select {
+	case reading <- struct{}{}:
+	case <-cancelled:
+		return f.endedOrCancelled()
+	}
+
+	// The Read before this one may have ended the transfer.
+	if err := f.endedOrCancelled(); err != nil {
+		<-reading
+		return err
+	}
+	return nil
+}
+
+func (f *IncomingMessage) endRead() {
+	<-f.reading
+}
+
+// endedOrCancelled returns the error that ended the transfer. If there is
+// none and the context is cancelled, that ends it: the transit connection
+// is closed, which also releases a Read that is waiting on it.
+func (f *IncomingMessage) endedOrCancelled() error {
+	f.mu.Lock()
+	if f.readErr != nil {
+		err := f.readErr
+		f.mu.Unlock()
+		return err
+	}
+	if f.ctx == nil {
+		// a text message
+		f.mu.Unlock()
+		return nil
+	}
+	err := f.ctx.Err()
+	if err == nil {
+		f.mu.Unlock()
+		return nil
+	}
+	f.readErr = err
+	f.mu.Unlock()
+
+	f.endTransit()
+	return err
+}
+
+// startRead reports whether the calling Read is the one that has to set up
+// the transfer. It returns an error if the transfer has ended, which
+// includes a Reject that got in first.
+func (f *IncomingMessage) startRead() (initialize bool, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.readErr != nil {
+		return false, f.readErr
+	}
+	if f.transferInitialized {
+		return false, nil
+	}
+	f.transferInitialized = true
+	return true, nil
+}
+
+// readCrypt is called with the caller's turn to read, see beginRead, which
+// has checked that the transfer has not ended.
+func (f *IncomingMessage) readCrypt(p []byte) (int, error) {
+	initialize, err := f.startRead()
+	if err != nil {
 		return 0, err
 	}
 
-	if !f.transferInitialized {
-		f.transferInitialized = true
+	if initialize {
 		var err error
 		if f.claim() {
 			err = f.initializeTransfer()
@@ -471,7 +607,7 @@ func (f *IncomingMessage) readCrypt(p []byte) (int, error) {
 		if err != nil {
 			// Remember it: a later Read must get this error again and
 			// not go on to use a transfer that was never set up.
-			f.readErr = err
+			f.setReadErr(err)
 			return 0, err
 		}
 		if err := f.ctx.Err(); err != nil {
@@ -480,7 +616,7 @@ func (f *IncomingMessage) readCrypt(p []byte) (int, error) {
 			// cancel has closed that connection. For an empty file no
 			// read would find that out, and the acknowledgement that
 			// cannot be sent would pass for a clean end.
-			f.readErr = err
+			f.setReadErr(err)
 			f.endTransit()
 			return 0, err
 		}
@@ -499,7 +635,7 @@ func (f *IncomingMessage) readCrypt(p []byte) (int, error) {
 			} else if err == io.EOF {
 				err = io.ErrUnexpectedEOF
 			}
-			f.readErr = err
+			f.setReadErr(err)
 			return 0, err
 		}
 
@@ -510,8 +646,9 @@ func (f *IncomingMessage) readCrypt(p []byte) (int, error) {
 			// beyond it is not delivered, and the transfer is not
 			// acknowledged.
 			f.endTransit()
-			f.readErr = fmt.Errorf("sender sent more than the %d bytes it offered", f.TransferBytes64)
-			return 0, f.readErr
+			err := fmt.Errorf("sender sent more than the %d bytes it offered", f.TransferBytes64)
+			f.setReadErr(err)
+			return 0, err
 		}
 		f.buf = rec
 	}
@@ -529,7 +666,7 @@ func (f *IncomingMessage) readCrypt(p []byte) (int, error) {
 			return n, nil
 		}
 
-		f.readErr = io.EOF
+		f.setReadErr(io.EOF)
 
 		sum := f.sha256.Sum(nil)
 		ack := fileTransportAck{
@@ -573,11 +710,19 @@ func (f *IncomingMessage) AckOnEOF() {
 }
 
 // endTransit closes the transit connection and detaches it from the context.
+//
+// It may be called while a Read is at work, which that Read then sees as a
+// failed connection.
 func (f *IncomingMessage) endTransit() {
-	if f.stopCloseOnCancel != nil {
-		f.stopCloseOnCancel()
+	f.mu.Lock()
+	stopCloseOnCancel := f.stopCloseOnCancel
+	cryptor := f.cryptor
+	f.mu.Unlock()
+
+	if stopCloseOnCancel != nil {
+		stopCloseOnCancel()
 	}
-	if f.cryptor != nil {
-		f.cryptor.Close()
+	if cryptor != nil {
+		cryptor.Close()
 	}
 }
