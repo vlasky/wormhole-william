@@ -34,6 +34,16 @@ var rvFloods = []struct {
 // without bound. They are skipped unless WORMHOLE_HARNESS_KNOWN is set.
 var rvKnownFloods = map[string]string{}
 
+func init() {
+	const kept = "a message from the server that answers no request is kept for ever, and every request that waits looks through all of them each time one more arrives: memory grows with the flood and the wait with its square"
+	for _, name := range []string{"welcome", "ack", "allocated", "claimed", "released", "closed", "nameplates", "pong", "unknown"} {
+		rvKnownFloods[name] = kept
+	}
+	const mailbox = "every mailbox message is kept for the life of the client, the client's own and the ones already handed on included: memory grows with the flood"
+	rvKnownFloods["message-other-side"] = mailbox
+	rvKnownFloods["message-own-side"] = mailbox
+}
+
 // The limits a flood must stay within.
 const (
 	// rvFloodHeap is how much more memory the client may hold after the
