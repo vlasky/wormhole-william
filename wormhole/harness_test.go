@@ -73,68 +73,13 @@ func hEnvInt(name string, def int) int {
 	return def
 }
 
-// hQuiesce waits for the library's goroutines from earlier tests to end, so
-// that changing a package variable does not race with one of them.
-func hQuiesce(t testing.TB) {
-	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
-	for len(faultnet.LibraryGoroutines(nil)) > 0 && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
-}
-
-// hSetup points the library at nothing outside this machine and makes its
-// time limits short, for the test's duration. mode is "relay" or "direct".
-func hSetup(t testing.TB, mode string) {
-	t.Helper()
-	hQuiesce(t)
-
-	origURL, origRelay := DefaultRendezvousURL, DefaultTransitRelayAddress
-	origGoodbye := goodbyeTimeout
-	origClose, origWrite, origGrace := rendezvousCloseTimeout, rendezvousWriteTimeout, rendezvousCancelGrace
-	origDirect, origRelayConnect, origPair, origHandshake := directConnectTimeout, relayConnectTimeout, relayPairTimeout, transitHandshakeTimeout
-	origListener, origAddrs := testDisableLocalListener, nonLocalhostAddresses
-
-	// never the public servers
-	DefaultRendezvousURL = "ws://127.0.0.1:1/unused"
-	DefaultTransitRelayAddress = ""
-
-	goodbyeTimeout = hShort
-	rendezvousCloseTimeout, rendezvousWriteTimeout, rendezvousCancelGrace = hShort, hShort, hShort
-	directConnectTimeout = 400 * time.Millisecond
-	relayConnectTimeout = time.Second
-	relayPairTimeout = 800 * time.Millisecond
-	transitHandshakeTimeout = 1200 * time.Millisecond
-
-	testDisableLocalListener = mode != "direct"
-	if mode == "direct" {
-		// The library listens on every address, and offers the ones that
-		// are not loopback. It is given one of those to offer, and not
-		// 127.0.0.1: a port that is free on every address may be in use
-		// on 127.0.0.1 by another listener, of this harness or of
-		// another process, and that listener then gets the connection.
-		addrs := origAddrs()
-		if len(addrs) == 0 {
-			t.Skip("this machine has no address but loopback to offer for a direct connection")
-		}
-		sort.Strings(addrs)
-		nonLocalhostAddresses = func() []string { return addrs[:1] }
-	}
-
-	t.Cleanup(func() {
-		hQuiesce(t)
-		DefaultRendezvousURL, DefaultTransitRelayAddress = origURL, origRelay
-		goodbyeTimeout = origGoodbye
-		rendezvousCloseTimeout, rendezvousWriteTimeout, rendezvousCancelGrace = origClose, origWrite, origGrace
-		directConnectTimeout, relayConnectTimeout, relayPairTimeout, transitHandshakeTimeout = origDirect, origRelayConnect, origPair, origHandshake
-		testDisableLocalListener, nonLocalhostAddresses = origListener, origAddrs
-	})
-}
-
 // ---------------------------------------------------------------------
 // The tables.
 
-var hKinds = []string{"text", "file", "dir", "empty"}
+// hKinds are the kinds of transfer: a text, a file of three records, a
+// directory, a file with nothing in it, and a file that the receiver
+// rejects in place of reading it.
+var hKinds = []string{"text", "file", "dir", "empty", "reject"}
 var hModes = []string{"relay", "direct"}
 
 // hStep is one message of a transfer, in one direction, on one side's
@@ -171,10 +116,10 @@ var hMailboxSteps = []hStep{
 	{"mbox", "s2c:ack:add:version", "sr", ""},
 	{"mbox", "s2c:echo:version", "sr", ""},
 	{"mbox", "s2c:msg:version", "sr", ""},
-	{"mbox", "c2s:add:transit", "sr", "file,dir,empty"},
-	{"mbox", "s2c:ack:add:transit", "sr", "file,dir,empty"},
-	{"mbox", "s2c:echo:transit", "sr", "file,dir,empty"},
-	{"mbox", "s2c:msg:transit", "sr", "file,dir,empty"},
+	{"mbox", "c2s:add:transit", "sr", "file,dir,empty,reject"},
+	{"mbox", "s2c:ack:add:transit", "sr", "file,dir,empty,reject"},
+	{"mbox", "s2c:echo:transit", "sr", "file,dir,empty,reject"},
+	{"mbox", "s2c:msg:transit", "sr", "file,dir,empty,reject"},
 	{"mbox", "c2s:add:offer", "s", ""},
 	{"mbox", "s2c:ack:add:offer", "s", ""},
 	{"mbox", "s2c:echo:offer", "s", ""},
@@ -192,7 +137,8 @@ var hMailboxSteps = []hStep{
 // side is the one the bytes come from, except for relay-ok, where it is the
 // one that is told.
 var hTransitSteps = []hStep{
-	{"transit", "relay-request", "sr", "file,dir,empty"},
+	{"transit", "relay-request", "s", "file,dir,empty,reject"},
+	{"transit", "relay-request", "r", "file,dir,empty"},
 	{"transit", "relay-ok", "sr", "file,dir,empty"},
 	{"transit", "sender-header", "s", "file,dir,empty"},
 	{"transit", "receiver-header", "r", "file,dir,empty"},
@@ -268,7 +214,7 @@ var hActions = []struct {
 }
 
 func hAfterOffer(kind, conn string, st hStep) bool {
-	if kind == "text" {
+	if kind == "text" || kind == "reject" {
 		return false
 	}
 	if !st.mailbox() {
@@ -377,7 +323,7 @@ func hPayload(kind string) []byte {
 	switch kind {
 	case "text":
 		return []byte(hText)
-	case "file":
+	case "file", "reject":
 		return hFileData
 	}
 	return nil
@@ -387,7 +333,7 @@ func hSend(ctx context.Context, c *Client, kind string) (string, chan SendResult
 	switch kind {
 	case "text":
 		return c.SendText(ctx, hText)
-	case "file", "empty":
+	case "file", "empty", "reject":
 		return c.SendFile(ctx, "harness.bin", bytes.NewReader(hPayload(kind)))
 	case "dir":
 		var entries []DirectoryEntry
@@ -653,6 +599,21 @@ func hRun(scn hScenario, leaks bool) *hResult {
 		}
 		msg = m
 		close(received)
+
+		if scn.kind == "reject" {
+			rCall.Store("Reject")
+			began := time.Now()
+			err := m.Reject()
+			// Reject has the goodbye's limit, not the context's.
+			if took := time.Since(began); took > hShort+hBound {
+				res.violate("Reject took %v (%v); its limit is the goodbye's %v", took, err, hShort)
+			}
+			finish(&res.recv, rctx, err == nil, err)
+			if n, err := m.Read(make([]byte, 16)); n != 0 || err == nil {
+				res.violate("receiver: a Read after Reject returned %d bytes and error %v", n, err)
+			}
+			return
+		}
 
 		buf := make([]byte, 4096)
 		var data []byte
@@ -931,6 +892,17 @@ func hCheck(res *hResult) {
 
 	if scn.layer != "" && !res.fired {
 		res.violate("harness: the step was never reached")
+	}
+
+	if scn.kind == "reject" {
+		// For the receiver, success is Reject returning nil.
+		if s.ok {
+			res.violate("sender reported success for an offer that was rejected (Reject returned %v)", r.err)
+		}
+		if must, why := hMustSucceed(scn); must && r.ran && !(r.ok && !s.ok && !s.byCtx) {
+			res.violate("the rejection did not go through (Reject: %s; sender %s) though %s", r, s, why)
+		}
+		return
 	}
 
 	if r.ok {
