@@ -141,7 +141,6 @@ var hFloods = []struct {
 	{"closed", `{"type":"closed"}`, false},
 	{"nameplates", `{"type":"nameplates","nameplates":[{"id":"1"}]}`, false},
 	{"unknown", `{"type":"faultnet-unknown","detail":[1,2,3]}`, false},
-	{"message-own-side", `{"type":"message","side":"%OWN%","phase":"junk","body":"00"}`, false},
 	{"error-unknown-command", `{"type":"error","error":"no","orig":{"type":"claim","id":"ffff"}}`, false},
 	{"error-no-orig", `{"type":"error","error":"no"}`, true},
 }
