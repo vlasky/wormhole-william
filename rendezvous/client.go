@@ -129,10 +129,10 @@ type Client struct {
 	// It is a channel and not a mutex so that waiting for it can be given
 	// up: a command whose ack never comes must not hold up Close for ever.
 	sendCmd chan struct{}
-	// recent holds, under pendingMsgMu, the last few commands. The server
-	// may repeat what it said about them: their ids are not used again
-	// meanwhile, and a second ack or refusal for one of them is known for
-	// what it is.
+	// recent holds, under pendingMsgMu, the last command sent and the
+	// eight before it. The server may repeat what it said about them:
+	// their ids are not used again meanwhile, and a second ack or refusal
+	// for one of them is known for what it is.
 	recent []recentCmd
 	// cmdSeq counts the commands. It is used only by the holder of
 	// sendCmd.
@@ -991,8 +991,10 @@ func (c *Client) sendCommand(ctx context.Context, msg interface{}, replyType str
 		if add, ok := msg.(*msgs.Add); ok {
 			sent.isAdd, sent.phase = true, add.Phase
 		}
+		// this command and the eight before it: the oldest of those is
+		// not forgotten until this one has been answered
 		c.recent = append(c.recent, sent)
-		if len(c.recent) > 8 {
+		if len(c.recent) > 9 {
 			c.recent = c.recent[1:]
 		}
 		// On a failed session only the close is waited on, and that

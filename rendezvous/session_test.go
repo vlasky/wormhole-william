@@ -692,6 +692,57 @@ func TestUndecodableMessageDuringCloseEndsIt(t *testing.T) {
 	}
 }
 
+// A second ack for one of the eight commands before the one in flight is a
+// repeat, and is passed over, as it was before the session could fail:
+// 42fd6a6 forgot the eighth as soon as the next command was sent, and
+// failed that command over the repeat. One for the ninth before it names a
+// command that is no longer known, and fails the command in flight, as
+// before.
+func TestSecondAckOfOneOfTheEightCommandsBeforeIsIgnored(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		earlier int
+		fails   bool
+	}{
+		{"the eighth before", 8, false},
+		{"the ninth before", 9, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newDrivenServer(t)
+			c := d.connect()
+			ctx, cancel := context.WithTimeout(context.Background(), drivenWait)
+			defer cancel()
+
+			// nine commands, each of them answered
+			var cmds []map[string]interface{}
+			for i := 0; i < 9; i++ {
+				done := async(func() error { return c.AddMessage(ctx, "0", "body") })
+				cmd := d.expect("add")
+				d.ack(cmd)
+				if err := result(t, "an add", done); err != nil {
+					t.Fatal(err)
+				}
+				cmds = append(cmds, cmd)
+			}
+
+			done := async(func() error { return c.AddMessage(ctx, "0", "body") })
+			cmd := d.expect("add")
+			waitAwaiting(t, c, "")
+			d.ack(cmds[len(cmds)-tc.earlier])
+			d.processed(c)
+			d.ack(cmd)
+			err := result(t, "the add in flight", done)
+			if tc.fails {
+				if err == nil || !strings.Contains(err.Error(), "ack for different message") {
+					t.Fatalf("the add returned %v, want it failed by an ack for a command that is no longer known", err)
+				}
+			} else if err != nil {
+				t.Fatalf("the add returned %v after a second ack for the command %d before it", err, tc.earlier)
+			}
+		})
+	}
+}
+
 // The protocol does not say that a command's ack comes before its reply.
 // A reply that comes first is the command's all the same; the code before
 // this kept everything it was sent and so took it too.
