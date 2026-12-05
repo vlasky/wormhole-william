@@ -133,15 +133,24 @@ func (e Ed25519) ElementToBytes(i group.Element) []byte {
 
 // ElementFromBytes creates Ed25519 group element from given byte slice
 func (e Ed25519) ElementFromBytes(b []byte) (group.Element, error) {
+	if len(b) != e.ElementSize() {
+		return nil, fmt.Errorf("Element is %d bytes, expected %d", len(b), e.ElementSize())
+	}
+
 	var affinePoint AffinePoint
-	affinePoint.Decompress(b)
+	if err := affinePoint.Decompress(b); err != nil {
+		return nil, err
+	}
 
 	extendedPoint := affinePoint.ToExtended()
 	if extendedPoint.Cmp(&Zero) == 0 {
 		return nil, fmt.Errorf("Element is zero")
 	}
 
-	isingroup := extendedPoint.ScalarMult(L).(ExtendedPoint)
+	// The point may be outside the main subgroup, which is what is being
+	// checked, so only the slow form of scalar multiplication is safe:
+	// the fast one can yield Z = 0 for a point of small order.
+	isingroup := extendedPoint.ScalarMultSlow(L)
 	if isingroup.Cmp(&Zero) != 0 {
 		return nil, fmt.Errorf("Element is not in right group")
 	}
