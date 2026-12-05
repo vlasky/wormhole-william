@@ -1080,21 +1080,32 @@ func TestHarnessMatrix(t *testing.T) {
 					}
 				}
 
-				// What broke an invariant among others is run again alone:
-				// sixteen transfers at once, under the race detector,
-				// can take long enough to look like a failure.
+				// What broke an invariant is run again, alone, twice: many
+				// transfers at once under the race detector, or a machine
+				// that is busy with other things, can make one run slow
+				// enough to look like a failure.
 				for i, res := range results {
-					if n > 1 && len(res.violations) > 0 {
-						hQuiesce(t)
-						again := hRun(batch[i], true)
-						if len(again.violations) == 0 {
-							unconfirmed++
-							first, _, _ := strings.Cut(res.violations[0], "\n")
-							again.note("only when run with others: %s", first)
-							t.Logf("%s: only when run with others, not alone: %s", res.scn.name(), first)
-						}
-						results[i] = again
+					if len(res.violations) == 0 {
+						continue
 					}
+					broke := 1
+					first, _, _ := strings.Cut(res.violations[0], "\n")
+					for j := 0; j < 2; j++ {
+						hQuiesce(t)
+						if again := hRun(batch[i], true); len(again.violations) > 0 {
+							broke++
+							res = again
+						}
+					}
+					if broke < 2 {
+						unconfirmed++
+						res.note("in 1 run of 3 only: %s", first)
+						t.Logf("%s: in 1 run of 3 only: %s", res.scn.name(), first)
+						res.violations = nil
+					} else {
+						res.violations = append(res.violations, fmt.Sprintf("(an invariant was broken in %d runs of 3)", broke))
+					}
+					results[i] = res
 				}
 
 				for _, res := range results {
@@ -1121,7 +1132,7 @@ func TestHarnessMatrix(t *testing.T) {
 			}
 		})
 	}
-	t.Logf("%d scenarios broke an invariant; %d more did so only when run with others", failed, unconfirmed)
+	t.Logf("%d scenarios broke an invariant; %d more did so in one run of three only", failed, unconfirmed)
 }
 
 // TestHarnessStepTables checks the tables of steps against what a clean

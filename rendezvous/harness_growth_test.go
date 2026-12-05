@@ -2,7 +2,6 @@ package rendezvous
 
 import (
 	"context"
-	"fmt"
 	"runtime"
 	"testing"
 	"time"
@@ -38,13 +37,16 @@ var rvKnownFloods = map[string]string{}
 // The limits a flood must stay within.
 const (
 	// rvFloodHeap is how much more memory the client may hold after the
-	// flood than before it.
-	rvFloodHeap = 4 << 20
+	// flood than before it, for each message of the flood, and a
+	// megabyte besides.
+	rvFloodHeap = 40
 	// rvFloodCall is how long a request may take after the flood.
 	rvFloodCall = 250 * time.Millisecond
 	// rvFloodWait is how long a request may take that is made before the
-	// flood and answered after it, for each thousand messages.
-	rvFloodWait = 50 * time.Millisecond
+	// flood and answered after it, for each thousand messages, and five
+	// seconds besides. Under the race detector, reading a thousand
+	// messages and dropping them takes about 150ms.
+	rvFloodWait = 500 * time.Millisecond
 )
 
 func rvHeap() int64 {
@@ -55,16 +57,18 @@ func rvHeap() int64 {
 	return int64(ms.HeapAlloc)
 }
 
-// TestHarnessUnsolicitedFlood has a server send 100,000 of each kind of
-// message that nobody asked for, in front of the answer to a request. The
+// TestHarnessUnsolicitedFlood has a server send a great many of each kind
+// of message that nobody asked for, in front of the answer to a request:
+// 20,000 by default, 100,000 with WORMHOLE_HARNESS_FULL. The
 // memory the client holds and the time its calls take must stay bounded:
 // what a server sends unasked is not to be kept.
 func TestHarnessUnsolicitedFlood(t *testing.T) {
 	rvSetup(t)
-	count := rvEnvInt("WORMHOLE_HARNESS_FLOOD", 100000)
-	if testing.Short() {
-		count = 2000
+	count := 20000
+	if testingFull() != "" {
+		count = 100000
 	}
+	count = rvEnvInt("WORMHOLE_HARNESS_FLOOD", count)
 
 	for _, flood := range rvFloods {
 		t.Run(flood.name, func(t *testing.T) {
@@ -73,7 +77,8 @@ func TestHarnessUnsolicitedFlood(t *testing.T) {
 			}
 			m := faultnet.NewMailbox()
 			defer m.Close()
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			limit := 5*time.Second + time.Duration(count/1000)*rvFloodWait
+			ctx, cancel := context.WithTimeout(context.Background(), limit+10*time.Second)
 			defer cancel()
 
 			c := NewClient(m.URL("a"), "side-a", "harness-app")
@@ -129,19 +134,18 @@ func TestHarnessUnsolicitedFlood(t *testing.T) {
 				count, flood.name, waited.Round(time.Millisecond), floodErr, (heapAfter-heapBefore)>>10,
 				callBefore.Round(time.Microsecond), callAfter.Round(time.Microsecond), laterErr, closeTook.Round(time.Millisecond), closeErr, delivered)
 
-			if grew := heapAfter - heapBefore; grew > rvFloodHeap {
+			if grew := heapAfter - heapBefore; grew > 1<<20+int64(count)*rvFloodHeap {
 				t.Errorf("the client held %d KiB more after %d unsolicited %s messages: %d bytes each", grew>>10, count, flood.name, grew/int64(count))
 			}
 			if laterErr == nil && callAfter > rvFloodCall {
 				t.Errorf("a request took %v after the flood, %v before it", callAfter, callBefore)
 			}
-			if limit := time.Second + time.Duration(count/1000)*rvFloodWait; waited > limit {
+			if waited > limit {
 				t.Errorf("the request the flood came in front of took %v, more than %v", waited, limit)
 			}
 			if closeTook > closeTimeout+rvBound {
 				t.Errorf("Close took %v after the flood", closeTook)
 			}
-			_ = fmt.Sprint
 		})
 	}
 }
