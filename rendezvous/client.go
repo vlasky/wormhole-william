@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/psanford/wormhole-william/internal/crypto"
+	"github.com/psanford/wormhole-william/internal/rendezvoushooks"
 	"github.com/psanford/wormhole-william/rendezvous/internal/msgs"
 	"github.com/psanford/wormhole-william/version"
 	"nhooyr.io/websocket"
@@ -889,12 +890,16 @@ type notSentError struct {
 func (e *notSentError) Error() string { return e.err.Error() }
 func (e *notSentError) Unwrap() error { return e.err }
 
-// NotSent reports whether err, returned by one of the Client's methods,
+// notSent reports whether err, returned by one of the Client's methods,
 // means that the request was never sent to the server. A caller that numbers
 // its messages can then use the number again.
-func NotSent(err error) bool {
+func notSent(err error) bool {
 	var notSent *notSentError
 	return errors.As(err, &notSent)
+}
+
+func init() {
+	rendezvoushooks.NotSent = notSent
 }
 
 // idInUse reports whether the server may still send something under id for

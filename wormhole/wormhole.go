@@ -18,6 +18,7 @@ import (
 
 	"github.com/psanford/wormhole-william/internal/crypto"
 	"github.com/psanford/wormhole-william/internal/gospake2"
+	"github.com/psanford/wormhole-william/internal/rendezvoushooks"
 	"github.com/psanford/wormhole-william/rendezvous"
 	"golang.org/x/crypto/hkdf"
 	"golang.org/x/crypto/nacl/secretbox"
@@ -615,7 +616,7 @@ func (cc *clientProtocol) WriteVersion(ctx context.Context) error {
 	}
 
 	err = sendEncryptedMessage(ctx, cc.rc, jsonOut, cc.sharedKey, cc.sideID, phase)
-	if !rendezvous.NotSent(err) {
+	if !rendezvoushooks.NotSent(err) {
 		// It went out, even if we were cancelled before the server
 		// confirmed it.
 		cc.versionSent = true
@@ -642,7 +643,7 @@ func (cc *clientProtocol) WriteAppData(ctx context.Context, v *genericMessage) e
 	cc.phaseCounter++
 
 	err = sendEncryptedMessage(ctx, cc.rc, jsonOut, cc.sharedKey, cc.sideID, phase)
-	if rendezvous.NotSent(err) {
+	if rendezvoushooks.NotSent(err) {
 		// A message that was never sent must not use up a phase: the
 		// other side takes messages in order, and would wait for the
 		// missing one before looking at a later one, such as our

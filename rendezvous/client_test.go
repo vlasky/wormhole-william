@@ -1246,7 +1246,7 @@ func TestCommandAfterCloseIsRefusedUnsent(t *testing.T) {
 		t.Fatal("the client still holds its connection after Close")
 	}
 	err := c0.AddMessage(ctx, "0", "body")
-	if err == nil || !NotSent(err) {
+	if err == nil || !notSent(err) {
 		t.Fatalf("a command after Close returned %v; want an error marked as not sent", err)
 	}
 }
@@ -1266,7 +1266,7 @@ func TestUnackedCommandCountsAsSent(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("got %v, want the deadline", err)
 	}
-	if NotSent(err) {
+	if notSent(err) {
 		t.Fatal("a command that was written to the server is reported as not sent")
 	}
 }
