@@ -234,11 +234,12 @@ func TestAcceptSurvivesItsRelayWhenItCanBeReachedDirectly(t *testing.T) {
 			}
 
 			// the receiver arrives directly
-			// by the loopback address: the listener's own is the
+			// by the IPv6 loopback address: the listener's own is the
 			// wildcard, and another program may hold the same port
-			// on a more specific one
+			// on a more specific one, or for IPv4 alone, which takes
+			// connections to 127.0.0.1: see TestMain
 			port := transport.listener.Addr().(*net.TCPAddr).Port
-			conn, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+			conn, err := net.Dial("tcp", net.JoinHostPort("::1", strconv.Itoa(port)))
 			if err != nil {
 				t.Fatal(err)
 			}

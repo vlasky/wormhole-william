@@ -23,6 +23,18 @@ import (
 	"github.com/psanford/wormhole-william/rendezvous/rendezvousservertest"
 )
 
+// TestMain has the direct connections of the tests made to the IPv6
+// loopback address. A transfer listens on a port of every address, IPv4 and
+// IPv6 at once, and another program on the host may hold the same port for
+// IPv4 alone: connections to an IPv4 address of that port then go to it, and
+// it never answers. A transfer with no relay waited out the handshake limit
+// of five minutes that way. No IPv4-only listener can take a connection to
+// ::1.
+func TestMain(m *testing.M) {
+	nonLocalhostAddresses = func() []string { return []string{"::1"} }
+	os.Exit(m.Run())
+}
+
 func TestWormholeSendRecvText(t *testing.T) {
 	ctx := context.Background()
 
@@ -441,6 +453,7 @@ func TestWormholeFileTransportSendMidStreamCancel(t *testing.T) {
 		Reader:   bytes.NewReader(fileContent),
 		cancelAt: 1 << 10,
 		cancel:   cancel,
+		release:  make(chan struct{}),
 	}
 
 	code, resultCh, err := c0.SendFile(sendCtx, "file.txt", &splitR)
@@ -454,6 +467,7 @@ func TestWormholeFileTransportSendMidStreamCancel(t *testing.T) {
 	}
 
 	gotMsg, err := ioutil.ReadAll(receiver)
+	close(splitR.release)
 	if err == nil {
 		t.Fatalf("Expected read error but got none. got msg size: %d, orig_size: %d, cancel_at: %de", len(gotMsg), len(fileContent), splitR.cancelAt)
 	}
@@ -1063,23 +1077,31 @@ func (ts *testRelayServer) handleConn(c net.Conn) {
 	}
 }
 
+// splitReader gives up to cancelAt bytes and then calls cancel. The Read
+// after that waits for release, so that the rest of the data cannot go out
+// before the cancellation has ended the transfer: a cancel that comes as the
+// last of the data is sent may lose the race, and the transfer then
+// completes, which is not what is tested.
 type splitReader struct {
 	*bytes.Reader
 	offset    int
 	cancelAt  int
 	cancel    func()
 	didCancel bool
+	release   chan struct{}
 }
 
 func (s *splitReader) Read(b []byte) (int, error) {
+	if s.didCancel {
+		<-s.release
+	} else if len(b) > s.cancelAt-s.offset {
+		b = b[:s.cancelAt-s.offset]
+	}
 	n, err := s.Reader.Read(b)
 	s.offset += n
 	if !s.didCancel && s.offset >= s.cancelAt {
 		s.cancel()
 		s.didCancel = true
-		// yield the cpu to give the cancellation goroutine a chance
-		// to run (esp important for when GOMAXPROCS=1)
-		time.Sleep(1 * time.Millisecond)
 	}
 	return n, err
 }
