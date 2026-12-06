@@ -1277,12 +1277,20 @@ func TestReceiverReportsTheServerRefusingItsMessages(t *testing.T) {
 				<-resultCh
 			}()
 
+			var rc *rendezvous.Client
+			testHookReceiveRendezvous = func(c *rendezvous.Client) { rc = c }
+			defer func() { testHookReceiveRendezvous = nil }()
+
 			ctx, cancel := context.WithTimeout(context.Background(), safetyLimit)
 			defer cancel()
 			msg, err := receiver.Receive(ctx, code)
 			if err == nil {
 				// The offer came: the refusal is then met on the way to
-				// the data.
+				// the data. It is read before the answer could be sent.
+				// An answer sent first is refused as well, and the
+				// receiver, which goes by the first refusal, then tries
+				// to connect until its limits run out.
+				waitFailureKnown(ctx, rc)
 				_, err = io.ReadAll(msg)
 			}
 			if want := "rendezvous server error: " + reason; err == nil || err.Error() != want {
