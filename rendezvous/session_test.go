@@ -361,7 +361,7 @@ func TestFailedSessionReportsTheReasonAndCanStillSayGoodbye(t *testing.T) {
 			// use for a goodbye are not sent.
 			_, err := c.ListNameplates(ctx)
 			wantErr(t, "a later list", err, want)
-			if !NotSent(err) {
+			if !notSent(err) {
 				t.Fatal("the later list is not marked as not sent")
 			}
 			wantErr(t, "a later attach", c.AttachMailbox(ctx, "5"), want)
@@ -370,16 +370,16 @@ func TestFailedSessionReportsTheReasonAndCanStillSayGoodbye(t *testing.T) {
 
 			err = c.AddMessage(ctx, "1", "more")
 			wantErr(t, "a later add", err, want)
-			if !NotSent(err) {
+			if !notSent(err) {
 				t.Fatal("the later add is not marked as not sent")
 			}
 
 			// A last message for the other side is sent, and the caller
 			// is told at once that the session has failed: nothing here
 			// acks it.
-			err = c.AddLastMessage(ctx, "1", "notice")
+			err = c.addLastMessage(ctx, "1", "notice")
 			wantErr(t, "a last message", err, want)
-			if NotSent(err) {
+			if notSent(err) {
 				t.Fatal("the last message is marked as not sent")
 			}
 			// It is the next thing the server gets: the list, the claim,
@@ -392,7 +392,7 @@ func TestFailedSessionReportsTheReasonAndCanStillSayGoodbye(t *testing.T) {
 			late := c.MsgChan(ctx)
 			wantErrorEvent(t, late, want)
 			wantBody(t, late, "from the other side")
-			if phase, ok := RefusedMessage(err); ok != (how == "add refused") || (ok && phase != "0") {
+			if phase, ok := refusedMessage(err); ok != (how == "add refused") || (ok && phase != "0") {
 				t.Fatalf("the error is reported as the refusal of a message: %v, phase %q", ok, phase)
 			}
 
@@ -484,13 +484,13 @@ func TestRefusalOfAnAbandonedAddFailsTheSession(t *testing.T) {
 			want := "rendezvous server error: must open mailbox before adding"
 			_, err := c.ListNameplates(ctx)
 			wantErr(t, "the call after the refused add", err, want)
-			wantErr(t, "an add after the refused add", c.AddLastMessage(ctx, "1", "again"), want)
+			wantErr(t, "an add after the refused add", c.addLastMessage(ctx, "1", "again"), want)
 			d.expect("add")
 			if order == "error alone" {
 				// the ack that was owed, just as the next add is out
 				d.ack(addCmd)
 				d.processed(c)
-				wantErr(t, "an add after the late ack", c.AddLastMessage(ctx, "2", "again"), want)
+				wantErr(t, "an add after the late ack", c.addLastMessage(ctx, "2", "again"), want)
 				d.expect("add")
 			}
 			wantErr(t, "Close", d.goodbye(c, Errory), want)
@@ -1125,7 +1125,7 @@ func TestManyRefusedAddsDoNotPileUp(t *testing.T) {
 	// once one has failed, all do.
 	failed := false
 	for i := 0; i < 500; i++ {
-		err := c.AddLastMessage(ctx, "0", "body")
+		err := c.addLastMessage(ctx, "0", "body")
 		if err != nil && err.Error() != want {
 			t.Fatalf("add %d returned %v, want %q", i, err, want)
 		}

@@ -13,11 +13,22 @@ import (
 	"time"
 
 	"github.com/psanford/wormhole-william/internal/crypto"
+	"github.com/psanford/wormhole-william/internal/rendezvoushooks"
 	"github.com/psanford/wormhole-william/rendezvous/internal/msgs"
 	"github.com/psanford/wormhole-william/version"
 	"nhooyr.io/websocket"
 	"nhooyr.io/websocket/wsjson"
 )
+
+// The hooks give package wormhole the functions below that are not part of
+// this package's API.
+func init() {
+	rendezvoushooks.NotSent = notSent
+	rendezvoushooks.RefusedMessage = refusedMessage
+	rendezvoushooks.AddLastMessage = func(ctx context.Context, c rendezvoushooks.Client, phase, body string) error {
+		return c.(*Client).addLastMessage(ctx, phase, body)
+	}
+}
 
 // NewClient returns a Rendezvous client. URL is the websocket
 // url of Rendezvous server. SideID is the id for the client to
@@ -113,9 +124,10 @@ func (w *awaitedCmd) wakeUp() {
 // and when it quotes only the id of a command that is no longer among the
 // last few sent. Something that cannot be decoded fails the session too.
 // Every call then returns the reason, and no further command is sent but
-// AddLastMessage, the release of the nameplate and the close: see MsgChan
-// for what a listener is given, and for the limit on the other side's
-// messages, beyond which the session fails as well.
+// a last message telling the other side that the transfer is over, the
+// release of the nameplate and the close: see MsgChan for what a listener
+// is given, and for the limit on the other side's messages, beyond which
+// the session fails as well.
 type Client struct {
 	url       string
 	appID     string
@@ -446,12 +458,12 @@ type serverError struct {
 	phase      string
 }
 
-// RefusedMessage reports whether err, returned by one of the Client's
+// refusedMessage reports whether err, returned by one of the Client's
 // methods or carried by an event of its MsgChan, is the server's refusal of
 // a message that was added to the mailbox, and if so the phase of that
 // message. The server confirms a message before it refuses it, so the call
 // that added it has returned without an error by then.
-func RefusedMessage(err error) (phase string, ok bool) {
+func refusedMessage(err error) (phase string, ok bool) {
 	var refusal *serverError
 	if errors.As(err, &refusal) && refusal.refusedAdd {
 		return refusal.phase, true
@@ -645,12 +657,12 @@ func (c *Client) AddMessage(ctx context.Context, phase, body string) error {
 	return c.request(ctx, &addReq, nil, false)
 }
 
-// AddLastMessage adds a message to the opened mailbox like AddMessage, and
+// addLastMessage adds a message to the opened mailbox like AddMessage, and
 // does so on a session that has failed as well. It is for telling the other
 // side that the transfer is over. On a failed session the message is
 // written to the server and the failure is then returned at once, without
 // waiting for the server to confirm the message.
-func (c *Client) AddLastMessage(ctx context.Context, phase, body string) error {
+func (c *Client) addLastMessage(ctx context.Context, phase, body string) error {
 	addReq := msgs.Add{
 		Phase: phase,
 		Body:  body,
@@ -1101,12 +1113,12 @@ type notSentError struct {
 func (e *notSentError) Error() string { return e.err.Error() }
 func (e *notSentError) Unwrap() error { return e.err }
 
-// NotSent reports whether err, returned by one of the Client's methods,
+// notSent reports whether err, returned by one of the Client's methods,
 // means that the request was never sent to the server. A caller that numbers
 // its messages can then use the number again.
-func NotSent(err error) bool {
-	var notSent *notSentError
-	return errors.As(err, &notSent)
+func notSent(err error) bool {
+	var e *notSentError
+	return errors.As(err, &e)
 }
 
 // freeID returns an id for a new command: one under which the server cannot

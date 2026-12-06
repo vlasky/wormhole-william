@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 
 	"github.com/psanford/wormhole-william/internal/crypto"
+	"github.com/psanford/wormhole-william/internal/rendezvoushooks"
 	"github.com/psanford/wormhole-william/rendezvous"
 )
 
@@ -283,7 +284,7 @@ func (c *Client) Receive(ctx context.Context, code string) (fr *IncomingMessage,
 			// that is waited for.
 			var never answerMsg
 			err := collector.waitFor(&never)
-			if phase, refused := rendezvous.RefusedMessage(err); refused && phase == answerPhase {
+			if phase, refused := rendezvoushooks.RefusedMessage(err); refused && phase == answerPhase {
 				stopTrying(err)
 				return
 			}

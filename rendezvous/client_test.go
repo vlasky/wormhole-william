@@ -597,7 +597,7 @@ func TestCancelledClientLetsGoOfTheConnection(t *testing.T) {
 	// A call made now is given the reason on record, and not what a write
 	// to the closed connection returns.
 	err := c.AddMessage(context.Background(), "0", "x")
-	if !errors.Is(err, context.Canceled) || !NotSent(err) || !strings.HasPrefix(err.Error(), "WS Read: ") {
+	if !errors.Is(err, context.Canceled) || !notSent(err) || !strings.HasPrefix(err.Error(), "WS Read: ") {
 		t.Fatalf("a request on the connection that is gone returned %v, want the reason reading stopped", err)
 	}
 }
@@ -1252,7 +1252,7 @@ func TestCommandAfterCloseIsRefusedUnsent(t *testing.T) {
 		t.Fatal("the client still holds its connection after Close")
 	}
 	err := c0.AddMessage(ctx, "0", "body")
-	if err == nil || !NotSent(err) {
+	if err == nil || !notSent(err) {
 		t.Fatalf("a command after Close returned %v; want an error marked as not sent", err)
 	}
 }
@@ -1278,7 +1278,7 @@ func TestUnackedCommandCountsAsSent(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v, want the cancellation", err)
 	}
-	if NotSent(err) {
+	if notSent(err) {
 		t.Fatal("a command that was written to the server is reported as not sent")
 	}
 }
@@ -1757,7 +1757,7 @@ func TestRequestIDSelectionEnds(t *testing.T) {
 	}
 
 	spokenFor("")
-	if err := list(); err == nil || !NotSent(err) {
+	if err := list(); err == nil || !notSent(err) {
 		t.Fatalf("with no id free the command returned %v, want an error for a command that was not sent", err)
 	}
 
@@ -1773,7 +1773,7 @@ func TestRequestIDSelectionEnds(t *testing.T) {
 		t.Fatalf("the recent ids are %v, want that of the bind alone", recent)
 	}
 	spokenFor(recent[0])
-	if err := list(); err == nil || !NotSent(err) {
+	if err := list(); err == nil || !notSent(err) {
 		t.Fatalf("with only a recent id free the command returned %v, want an error for a command that was not sent", err)
 	}
 

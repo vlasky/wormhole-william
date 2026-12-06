@@ -18,6 +18,7 @@ import (
 
 	"github.com/psanford/wormhole-william/internal/crypto"
 	"github.com/psanford/wormhole-william/internal/gospake2"
+	"github.com/psanford/wormhole-william/internal/rendezvoushooks"
 	"github.com/psanford/wormhole-william/rendezvous"
 	"golang.org/x/crypto/hkdf"
 	"golang.org/x/crypto/nacl/secretbox"
@@ -152,7 +153,7 @@ func sendEncryptedMessage(ctx context.Context, rc *rendezvous.Client, msg, share
 	hexNonceAndSealedMsg := hex.EncodeToString(nonceAndSealedMsg)
 
 	if last {
-		return rc.AddLastMessage(ctx, phase, hexNonceAndSealedMsg)
+		return rendezvoushooks.AddLastMessage(ctx, rc, phase, hexNonceAndSealedMsg)
 	}
 	return rc.AddMessage(ctx, phase, hexNonceAndSealedMsg)
 }
@@ -656,7 +657,7 @@ func (cc *clientProtocol) WriteVersion(ctx context.Context) error {
 	}
 
 	err = sendEncryptedMessage(ctx, cc.rc, jsonOut, cc.sharedKey, cc.sideID, phase, false)
-	if !rendezvous.NotSent(err) {
+	if !rendezvoushooks.NotSent(err) {
 		// It went out, even if we were cancelled before the server
 		// confirmed it.
 		cc.versionSent = true
@@ -686,14 +687,14 @@ func (cc *clientProtocol) WriteAppData(ctx context.Context, v *genericMessage) e
 	// when the rendezvous session has failed, which nothing else is: the
 	// transfer does not go on from there.
 	err = sendEncryptedMessage(ctx, cc.rc, jsonOut, cc.sharedKey, cc.sideID, phase, v.Error != nil)
-	if rendezvous.NotSent(err) {
+	if rendezvoushooks.NotSent(err) {
 		// A message that was never sent must not use up a phase: the
 		// other side takes messages in order, and would wait for the
 		// missing one before looking at a later one, such as our
 		// goodbye.
 		cc.phaseCounter--
 	}
-	if !rendezvous.NotSent(err) && v.Error != nil {
+	if !rendezvoushooks.NotSent(err) && v.Error != nil {
 		// It went out, even if the session has failed and that is
 		// what was returned: the other side is not told a second time.
 		cc.errorSent = true
