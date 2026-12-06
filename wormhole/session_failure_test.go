@@ -29,6 +29,15 @@ func lessUnderRace(n, less int) int {
 	return n
 }
 
+// safetyLimit is how long a test waits for something that happens unless
+// the library is at fault. It is no measure of speed, and is far longer than
+// anything takes on a slow machine.
+const safetyLimit = 2 * time.Minute
+
+// farOff is a time limit of the library that a test is not about, set
+// beyond safetyLimit so that the test can never run into it.
+const farOff = 10 * time.Minute
+
 // What a faultProxy does to its side when the time comes.
 const (
 	// the server reports an error that quotes no command
@@ -311,7 +320,7 @@ func (p *faultProxy) failNow() {
 // waitSeen waits until the proxy has passed on what is named: see seen.
 func (p *faultProxy) waitSeen(t *testing.T, what string) {
 	t.Helper()
-	limit := time.After(20 * time.Second)
+	limit := time.After(safetyLimit)
 	for {
 		select {
 		case saw := <-p.seen:
@@ -350,7 +359,7 @@ func (p *faultProxy) goodbye(t *testing.T) (closeCmd map[string]interface{}, not
 				return m, notices
 			}
 			notices++
-		case <-time.After(5 * time.Second):
+		case <-time.After(safetyLimit):
 			t.Fatal("the server was not told goodbye after the session failed")
 		}
 	}
@@ -465,7 +474,7 @@ func offerPhase(kind string) string {
 func runSessionFailure(t *testing.T, failing, kind, how string, tc sessionFailureCase) {
 	testDisableLocalListener = true
 	defer func() { testDisableLocalListener = false }()
-	setTransitTimeouts(t, time.Minute, time.Minute)
+	setTransitTimeouts(t, farOff, farOff)
 
 	rs := rendezvousservertest.NewServer()
 	defer rs.Close()
@@ -489,7 +498,7 @@ func runSessionFailure(t *testing.T, failing, kind, how string, tc sessionFailur
 	testHookReceiveRendezvous = func(c *rendezvous.Client) { rc = c }
 	defer func() { testHookReceiveRendezvous = nil }()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*safetyLimit)
 	defer cancel()
 	peerCtx, peerCancel := context.WithCancel(ctx)
 	defer peerCancel()
@@ -540,7 +549,7 @@ func runSessionFailure(t *testing.T, failing, kind, how string, tc sessionFailur
 
 	select {
 	case <-proxy.fired:
-	case <-time.After(20 * time.Second):
+	case <-time.After(safetyLimit):
 		t.Fatal("the transfer did not get as far as the point where the session fails")
 	}
 	failedAt := time.Now()
@@ -548,8 +557,8 @@ func runSessionFailure(t *testing.T, failing, kind, how string, tc sessionFailur
 	var outcome sessionOutcome
 	select {
 	case outcome = <-ours:
-	case <-time.After(10 * time.Second):
-		t.Fatalf("the %s reported nothing within 10s of its session failing", failing)
+	case <-time.After(safetyLimit):
+		t.Fatalf("the %s reported nothing after its session failed", failing)
 	}
 	if took := time.Since(failedAt); took > 5*time.Second {
 		t.Errorf("the %s took %v to report that its session had failed", failing, took)
@@ -614,8 +623,8 @@ func runSessionFailure(t *testing.T, failing, kind, how string, tc sessionFailur
 		var got sessionOutcome
 		select {
 		case got = <-theirs:
-		case <-time.After(10 * time.Second):
-			t.Fatalf("the other side is still waiting 10s after the %s failed", failing)
+		case <-time.After(safetyLimit):
+			t.Fatalf("the other side is still waiting after the %s failed", failing)
 		}
 		switch peer {
 		case peerSucceeds:
@@ -696,14 +705,23 @@ func TestSenderReportsASessionFailureInEveryPhase(t *testing.T) {
 			peer:  always(peerNotTold),
 		},
 		{
-			name:  "open refused",
-			fault: func(string) sessionFault { return sessionFault{refuse: command("open")} },
-			peer:  always(peerNotTold),
+			// The open is acked before it is refused, and the pake
+			// follows the ack at once: it may be on its way before the
+			// refusal is read.
+			name:    "open refused",
+			fault:   func(string) sessionFault { return sessionFault{refuse: command("open")} },
+			oneMore: true,
+			peer:    always(peerNotTold),
 		},
 		{
-			name:  "pake refused",
-			fault: func(string) sessionFault { return sessionFault{refuse: addOf("pake")} },
-			peer:  always(peerNotTold),
+			// The other side's pake is held. Were it to come before
+			// the refusal was read, the version could follow, then a
+			// notice, and the other side would fail on the version.
+			name: "pake refused",
+			fault: func(string) sessionFault {
+				return sessionFault{refuse: addOf("pake"), hold: phaseIs("pake")}
+			},
+			peer: always(peerNotTold),
 		},
 		{
 			name: "fails while waiting for the pake",
@@ -795,14 +813,23 @@ func TestReceiverReportsASessionFailureInEveryPhase(t *testing.T) {
 			peer:  always(peerNotTold),
 		},
 		{
-			name:  "open refused",
-			fault: func(string) sessionFault { return sessionFault{refuse: command("open")} },
-			peer:  always(peerNotTold),
+			// The open is acked before it is refused, and the pake
+			// follows the ack at once: it may be on its way before the
+			// refusal is read.
+			name:    "open refused",
+			fault:   func(string) sessionFault { return sessionFault{refuse: command("open")} },
+			oneMore: true,
+			peer:    always(peerNotTold),
 		},
 		{
-			name:  "pake refused",
-			fault: func(string) sessionFault { return sessionFault{refuse: addOf("pake")} },
-			peer:  always(peerNotTold),
+			// The other side's pake is held. Were it to come before
+			// the refusal was read, the version could follow, then a
+			// notice, and the other side would fail on the version.
+			name: "pake refused",
+			fault: func(string) sessionFault {
+				return sessionFault{refuse: addOf("pake"), hold: phaseIs("pake")}
+			},
+			peer: always(peerNotTold),
 		},
 		{
 			name: "fails while waiting for the pake",
@@ -945,7 +972,7 @@ func TestOtherSideIsToldOfAnErrorOnce(t *testing.T) {
 		}
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), safetyLimit)
 	defer cancel()
 	rc := rendezvous.NewClient(url, "side-a", "app")
 	if _, err := rc.Connect(ctx); err != nil {
