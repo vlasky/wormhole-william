@@ -190,7 +190,7 @@ func TestLargeMailboxMessage(t *testing.T) {
 	defer ts.Close()
 	c0, c1 := connectedPair(t, ts)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), safetyLimit)
 	defer cancel()
 
 	body := strings.Repeat("ab", 100_000)
@@ -218,7 +218,7 @@ func TestMsgChanReportsLostConnection(t *testing.T) {
 	defer ts.Close()
 	_, c1 := connectedPair(t, ts)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), safetyLimit)
 	defer cancel()
 
 	msgs := c1.MsgChan(ctx)
@@ -256,7 +256,7 @@ func TestMsgChanReportsLostConnection(t *testing.T) {
 // made in another goroutine has got as far as waiting.
 func waitAwaiting(t *testing.T, c *Client, replyType string) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(safetyLimit)
 	for {
 		c.pendingMsgMu.Lock()
 		found := false
@@ -308,7 +308,7 @@ func ackingServer(t *testing.T, seen func(ctx context.Context, ws *websocket.Con
 // to fail, not wait, and so has one made afterwards, with the same reason.
 func TestRequestFailsWhenConnectionIsLost(t *testing.T) {
 	c := NewClient(ackingServer(t, nil), crypto.RandSideID(), "superlatively-abbeys")
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), safetyLimit)
 	defer cancel()
 	if _, err := c.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -355,7 +355,7 @@ func TestMsgChanAfterClose(t *testing.T) {
 	defer ts.Close()
 	_, c1 := connectedPair(t, ts)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), safetyLimit)
 	defer cancel()
 
 	msgCh := c1.MsgChan(ctx)
@@ -379,7 +379,7 @@ func TestMsgChanAfterClose(t *testing.T) {
 func TestServerErrorFailsTheRequest(t *testing.T) {
 	ts := rendezvousservertest.NewServer()
 	defer ts.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), safetyLimit)
 	defer cancel()
 
 	appID := "superlatively-abbeys"
@@ -475,7 +475,7 @@ func TestCloseDoesNotWaitForEverOnASilentServer(t *testing.T) {
 		if err == nil {
 			t.Error("Close reported success although the server never confirmed")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(safetyLimit):
 		t.Fatal("Close is still waiting for the server")
 	}
 
@@ -484,7 +484,7 @@ func TestCloseDoesNotWaitForEverOnASilentServer(t *testing.T) {
 		if ok {
 			t.Error("got an event after Close, want the channel closed")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(safetyLimit):
 		t.Fatal("the mailbox channel was not closed after Close")
 	}
 }
@@ -493,6 +493,10 @@ func TestCloseDoesNotWaitForEverOnASilentServer(t *testing.T) {
 // last message for the other side and close the mailbox. Cancelling used to
 // end the connection on the spot, so the other side was never told.
 func TestGoodbyeAfterCancel(t *testing.T) {
+	// Out of reach, so that only the cancel can let the listener go.
+	defer func(orig time.Duration) { cancelGrace = orig }(cancelGrace)
+	cancelGrace = 10 * time.Minute
+
 	ts := rendezvousservertest.NewServer()
 	defer ts.Close()
 
@@ -532,14 +536,14 @@ func TestGoodbyeAfterCancel(t *testing.T) {
 				t.Fatal("mailbox channel still open after the cancel")
 			}
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("mailbox listener still waiting 2s after the cancel")
+	case <-time.After(safetyLimit):
+		t.Fatal("mailbox listener still waiting after the cancel")
 	}
 	if err := c0.AddMessage(ctx0, "0", "late"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("request under the cancelled context returned %v, want context.Canceled", err)
 	}
 
-	byeCtx, byeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	byeCtx, byeCancel := context.WithTimeout(context.Background(), safetyLimit)
 	defer byeCancel()
 	if err := c0.AddMessage(byeCtx, "1", "goodbye"); err != nil {
 		t.Fatalf("goodbye message: %s", err)
@@ -553,7 +557,7 @@ func TestGoodbyeAfterCancel(t *testing.T) {
 		if got.Body != "goodbye" {
 			t.Fatalf("other side got %+v, want the goodbye", got)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(safetyLimit):
 		t.Fatal("the goodbye did not reach the other side")
 	}
 }
@@ -575,7 +579,7 @@ func TestCancelledClientLetsGoOfTheConnection(t *testing.T) {
 	}
 	cancel()
 
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(safetyLimit)
 	for {
 		err, _ := c.readError()
 		if err != nil {
@@ -585,7 +589,7 @@ func TestCancelledClientLetsGoOfTheConnection(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("connection still being read 5s after the cancel")
+			t.Fatal("connection still being read after the cancel")
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -663,7 +667,7 @@ func TestCloseIsNotHeldUpByACommandWaitingForItsAck(t *testing.T) {
 
 	select {
 	case <-closed:
-	case <-time.After(5 * time.Second):
+	case <-time.After(safetyLimit):
 		t.Fatal("Close still waiting behind a command that has had no ack")
 	}
 
@@ -672,7 +676,7 @@ func TestCloseIsNotHeldUpByACommandWaitingForItsAck(t *testing.T) {
 		if err == nil {
 			t.Error("the command reported success without an ack")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(safetyLimit):
 		t.Fatal("the command is still waiting after Close")
 	}
 }
@@ -696,7 +700,7 @@ func TestCancelledMailboxListenerWithUndeliveredMessageIsReleased(t *testing.T) 
 	cancel()
 
 	// The listener takes itself off the list as it ends.
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(safetyLimit)
 	for {
 		c1.pendingMsgMu.Lock()
 		listeners := len(c1.pendingMailboxWaiters)
@@ -705,7 +709,7 @@ func TestCancelledMailboxListenerWithUndeliveredMessageIsReleased(t *testing.T) 
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("the mailbox listener is still there 5s after the cancel")
+			t.Fatal("the mailbox listener is still there after the cancel")
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -757,7 +761,7 @@ func TestGoodbyeIsNotConfusedByTheAckOfACancelledCommand(t *testing.T) {
 	go func() { added <- c.AddMessage(ctx, "held", "body") }()
 	select {
 	case <-held:
-	case <-time.After(5 * time.Second):
+	case <-time.After(safetyLimit):
 		t.Fatal("the server never got the command")
 	}
 	cancel()
@@ -767,7 +771,7 @@ func TestGoodbyeIsNotConfusedByTheAckOfACancelledCommand(t *testing.T) {
 	close(release)
 	time.Sleep(100 * time.Millisecond)
 
-	byeCtx, byeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	byeCtx, byeCancel := context.WithTimeout(context.Background(), safetyLimit)
 	defer byeCancel()
 	if err := c.AddMessage(byeCtx, "bye", "body"); err != nil {
 		t.Fatalf("goodbye message: %s", err)
@@ -807,7 +811,7 @@ func TestAckWithAnUnknownIDIsAnError(t *testing.T) {
 	})
 
 	c := NewClient(url, crypto.RandSideID(), "superlatively-abbeys")
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), safetyLimit)
 	defer cancel()
 	_, err := c.Connect(ctx)
 	if err == nil || !strings.Contains(err.Error(), "ack for different message") {
@@ -869,7 +873,7 @@ func TestReplyToAnAbandonedRequestIsNotGivenToALaterOne(t *testing.T) {
 	}
 	close(release)
 
-	later, laterCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	later, laterCancel := context.WithTimeout(context.Background(), safetyLimit)
 	defer laterCancel()
 	// The late reply is dropped when it comes; the new request gets its
 	// own answer.
@@ -980,7 +984,7 @@ func TestAbandonedRequestDoesNotDisturbLaterOnes(t *testing.T) {
 		t.Fatalf("cancelled request returned %v", err)
 	}
 
-	later, laterCancel := context.WithTimeout(bg, 5*time.Second)
+	later, laterCancel := context.WithTimeout(bg, safetyLimit)
 	defer laterCancel()
 
 	// The late reply comes, as a server sends it: before it answers
@@ -1054,7 +1058,7 @@ func TestRefusedThenAbandonedRequestLeavesNothingOwed(t *testing.T) {
 		default:
 		}
 
-		later, laterCancel := context.WithTimeout(bg, 5*time.Second)
+		later, laterCancel := context.WithTimeout(bg, safetyLimit)
 		err := c.AttachMailbox(later, "2")
 		laterCancel()
 		if err != nil {
@@ -1110,7 +1114,7 @@ func TestCancelDuringACommandLeavesTheConnectionUsable(t *testing.T) {
 		cancel()
 		<-done
 
-		later, laterCancel := context.WithTimeout(bg, 5*time.Second)
+		later, laterCancel := context.WithTimeout(bg, safetyLimit)
 		err := c.AddMessage(later, "1", "after")
 		laterCancel()
 		if err != nil {
@@ -1136,7 +1140,7 @@ func TestDuplicateAckIsIgnored(t *testing.T) {
 	})
 
 	c := NewClient(url, crypto.RandSideID(), "superlatively-abbeys")
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), safetyLimit)
 	defer cancel()
 	if _, err := c.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -1174,7 +1178,7 @@ func TestErrorBeforeAckDoesNotDisturbLaterCommands(t *testing.T) {
 	})
 
 	c := NewClient(url, crypto.RandSideID(), "superlatively-abbeys")
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), safetyLimit)
 	defer cancel()
 	if _, err := c.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -1221,13 +1225,13 @@ func TestMsgChanAfterFailedConnectIsClosed(t *testing.T) {
 	c.MsgChan(context.Background())
 	// long enough for the listener to have started
 	time.Sleep(100 * time.Millisecond)
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(safetyLimit)
 	for {
 		if listeners() <= before {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("the mailbox listener is still there 5s after the failed Connect")
+			t.Fatal("the mailbox listener is still there after the failed Connect")
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -1253,7 +1257,10 @@ func TestCommandAfterCloseIsRefusedUnsent(t *testing.T) {
 	}
 }
 
-// A command that went out and was not acked in time is not "not sent".
+// A command that went out and was given up on before its ack is not "not
+// sent". It is given up on once it is on the books as waiting for its ack,
+// which it is from just before it is written: a time limit could run out
+// before that on a busy machine.
 func TestUnackedCommandCountsAsSent(t *testing.T) {
 	url := scriptedServer(t, map[string]bool{"add": true}, nil)
 	c := NewClient(url, crypto.RandSideID(), "superlatively-abbeys")
@@ -1262,11 +1269,14 @@ func TestUnackedCommandCountsAsSent(t *testing.T) {
 	}
 	defer c.conn().CloseNow()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	err := c.AddMessage(ctx, "0", "body")
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("got %v, want the deadline", err)
+	added := async(func() error { return c.AddMessage(ctx, "0", "body") })
+	waitAwaiting(t, c, "")
+	cancel()
+	err := result(t, "the add", added)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want the cancellation", err)
 	}
 	if NotSent(err) {
 		t.Fatal("a command that was written to the server is reported as not sent")
@@ -1345,7 +1355,7 @@ func TestRefusalOfAnAbandonedRequestSettlesIt(t *testing.T) {
 			}
 			close(release)
 
-			later, laterCancel := context.WithTimeout(bg, 5*time.Second)
+			later, laterCancel := context.WithTimeout(bg, safetyLimit)
 			defer laterCancel()
 			for i := 0; i < 2; i++ {
 				if err := do(later); err != nil {
@@ -1367,37 +1377,61 @@ func TestRefusalOfAnAbandonedRequestSettlesIt(t *testing.T) {
 func TestFailedConnectClosesItsConnection(t *testing.T) {
 	for name, welcome := range map[string]bool{"no welcome": false, "bind not acked": true} {
 		t.Run(name, func(t *testing.T) {
+			// Out of reach: only Connect can close the connection.
+			defer func(orig time.Duration) { cancelGrace = orig }(cancelGrace)
+			cancelGrace = 10 * time.Minute
+
 			serverSawClose := make(chan struct{})
+			// stuck says that the server has the connection and that
+			// Connect is now waiting for the welcome or for the ack of
+			// its bind, which do not come.
+			stuck := make(chan struct{})
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				ws, err := websocket.Accept(w, r, nil)
 				if err != nil {
 					return
 				}
 				defer ws.CloseNow()
+				waitingForBind := welcome
 				if welcome {
 					wsjson.Write(r.Context(), ws, map[string]interface{}{"type": "welcome", "welcome": map[string]string{}})
+				} else {
+					close(stuck)
 				}
 				for {
 					if _, _, err := ws.Read(r.Context()); err != nil {
 						close(serverSawClose)
 						return
 					}
+					if waitingForBind {
+						close(stuck)
+						waitingForBind = false
+					}
 				}
 			}))
 			defer srv.Close()
 
 			c := NewClient("ws"+strings.TrimPrefix(srv.URL, "http"), crypto.RandSideID(), "superlatively-abbeys")
-			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			if _, err := c.Connect(ctx); err == nil {
+			connected := async(func() error {
+				_, err := c.Connect(ctx)
+				return err
+			})
+			select {
+			case <-stuck:
+			case <-time.After(safetyLimit):
+				t.Fatal("Connect did not get as far as waiting for the server")
+			}
+			cancel()
+			if err := result(t, "Connect", connected); err == nil {
 				t.Fatal("Connect succeeded")
 			}
 
-			// well inside the time a cancelled connection is otherwise kept
 			select {
 			case <-serverSawClose:
-			case <-time.After(3 * time.Second):
-				t.Fatal("the connection was still open 3s after Connect failed")
+			case <-time.After(safetyLimit):
+				t.Fatal("the connection was still open after Connect failed")
 			}
 			if err := c.Close(context.Background(), Happy); err == nil || !strings.Contains(err.Error(), "non-open") {
 				t.Fatalf("Close returned %v, want it to find no open connection", err)
@@ -1422,7 +1456,7 @@ func TestCloseReleasesAMailboxListenerWithAnUndeliveredMessage(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(safetyLimit)
 	for {
 		c1.pendingMsgMu.Lock()
 		listeners := len(c1.pendingMailboxWaiters)
@@ -1431,7 +1465,7 @@ func TestCloseReleasesAMailboxListenerWithAnUndeliveredMessage(t *testing.T) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("the mailbox listener is still there 5s after Close")
+			t.Fatal("the mailbox listener is still there after Close")
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -1458,15 +1492,24 @@ func TestMessageOverTheLimitEndsTheConnection(t *testing.T) {
 	if _, err := c.Connect(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	// Making and reading 16 MiB takes seconds under the race detector on
+	// a busy machine, and the limit is a constant, so this waits for the
+	// event and not for a time: the limit below only keeps a hang from
+	// lasting for ever.
 	select {
 	case event, ok := <-c.MsgChan(context.Background()):
 		if !ok || event.Error == nil {
 			t.Fatalf("got %+v, want an error event", event)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("nothing reported 10s after an oversized message")
+	case <-time.After(safetyLimit):
+		t.Fatalf("nothing reported %v after an oversized message", safetyLimit)
 	}
 }
+
+// safetyLimit is how long a test waits for something that happens unless
+// the library is at fault. It is no measure of speed, and is far longer than
+// anything takes on a slow machine.
+const safetyLimit = 2 * time.Minute
 
 // A refusal with no text still reads as a refusal.
 func TestServerErrorWithoutText(t *testing.T) {
@@ -1474,7 +1517,7 @@ func TestServerErrorWithoutText(t *testing.T) {
 		"list": {"type": "error"},
 	})
 	c := NewClient(url, crypto.RandSideID(), "superlatively-abbeys")
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), safetyLimit)
 	defer cancel()
 	if _, err := c.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -1520,7 +1563,7 @@ func TestSlowReplyDoesNotHoldUpOtherCommands(t *testing.T) {
 	<-gotList
 	time.Sleep(50 * time.Millisecond)
 
-	ctx, cancel := context.WithTimeout(bg, 5*time.Second)
+	ctx, cancel := context.WithTimeout(bg, safetyLimit)
 	defer cancel()
 	if err := c.AddMessage(ctx, "0", "body"); err != nil {
 		t.Fatalf("a mailbox message behind an unanswered list returned %v", err)
@@ -1546,7 +1589,7 @@ func TestMsgChanAfterFailedDialIsClosed(t *testing.T) {
 	}
 
 	ch := c.MsgChan(context.Background())
-	deadline := time.After(5 * time.Second)
+	deadline := time.After(safetyLimit)
 	for {
 		select {
 		case _, ok := <-ch:
@@ -1554,7 +1597,7 @@ func TestMsgChanAfterFailedDialIsClosed(t *testing.T) {
 				return
 			}
 		case <-deadline:
-			t.Fatal("the mailbox channel is still open 5s after the failed dial")
+			t.Fatal("the mailbox channel is still open after the failed dial")
 		}
 	}
 }
@@ -1590,15 +1633,21 @@ func TestLostReplyDoesNotCostLaterCommandsTheirs(t *testing.T) {
 	}
 	defer c.conn().CloseNow()
 
-	short, cancel := context.WithTimeout(bg, 200*time.Millisecond)
-	_, err := c.ListNameplates(short)
+	// given up on once the server has acked it, whatever the speed of the
+	// machine
+	short, cancel := context.WithCancel(bg)
+	listed := async(func() error {
+		_, err := c.ListNameplates(short)
+		return err
+	})
+	waitAwaiting(t, c, "nameplates")
 	cancel()
-	if !errors.Is(err, context.DeadlineExceeded) {
+	if err := result(t, "the list whose reply was lost", listed); !errors.Is(err, context.Canceled) {
 		t.Fatalf("the list whose reply was lost returned %v", err)
 	}
 
 	for want := 2; want <= 4; want++ {
-		ctx, cancel := context.WithTimeout(bg, 2*time.Second)
+		ctx, cancel := context.WithTimeout(bg, safetyLimit)
 		got, err := c.ListNameplates(ctx)
 		cancel()
 		if err != nil || len(got) != 1 || got[0] != fmt.Sprint(want) {
@@ -1637,7 +1686,7 @@ func TestLateDuplicateAckIsIgnored(t *testing.T) {
 	})
 
 	c := NewClient(url, crypto.RandSideID(), "superlatively-abbeys")
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), safetyLimit)
 	defer cancel()
 	if _, err := c.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -1673,7 +1722,7 @@ func TestRequestIDSelectionEnds(t *testing.T) {
 	})
 
 	c := NewClient(url, crypto.RandSideID(), "superlatively-abbeys")
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*safetyLimit)
 	defer cancel()
 	if _, err := c.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -1701,7 +1750,7 @@ func TestRequestIDSelectionEnds(t *testing.T) {
 		select {
 		case err := <-done:
 			return err
-		case <-time.After(20 * time.Second):
+		case <-time.After(safetyLimit):
 			t.Fatal("the command is still looking for an id")
 			return nil
 		}

@@ -99,7 +99,7 @@ func together(t *testing.T, d time.Duration, what string, calls ...func()) {
 // where it waits, in the code that is shipped, for the tests alone.
 func waitBlockedIn(t *testing.T, fn string, n int) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(safetyLimit)
 	buf := make([]byte, 1<<20)
 	for {
 		// all of it: a dump that is cut short may leave out the
@@ -175,7 +175,7 @@ func TestReadsAndRejectsTogetherHaveOneWinner(t *testing.T) {
 				rejectErrs[j] = msg.Reject()
 			})
 		}
-		together(t, 10*time.Second, "Reads and Rejects together", calls...)
+		together(t, safetyLimit, "Reads and Rejects together", calls...)
 
 		gotInit := atomic.LoadInt32(&initializes)
 		gotReject := atomic.LoadInt32(&rejects)
@@ -238,14 +238,14 @@ func TestReadWhileRejectIsUnderWay(t *testing.T) {
 	go func() { rejectErr <- msg.Reject() }()
 	select {
 	case <-rejecting:
-	case <-time.After(5 * time.Second):
+	case <-time.After(safetyLimit):
 		t.Fatal("Reject did not get as far as telling the sender")
 	}
 	defer close(finishReject)
 
 	// The Reject is held up for as long as this takes: none of these may
 	// wait for it.
-	within(t, 5*time.Second, "Read and Reject during a Reject", func() {
+	within(t, safetyLimit, "Read and Reject during a Reject", func() {
 		for i := 0; i < 2; i++ {
 			if n, err := msg.Read(make([]byte, 16)); n != 0 || !isRejected(err) {
 				t.Errorf("Read during Reject returned n=%d err=%v", n, err)
@@ -262,7 +262,7 @@ func TestReadWhileRejectIsUnderWay(t *testing.T) {
 		if err != rejectFailed {
 			t.Fatalf("Reject returned %v, want what telling the sender returned", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(safetyLimit):
 		t.Fatal("Reject did not return")
 	}
 }
@@ -297,7 +297,7 @@ func TestRejectWhileReadIsSettingUp(t *testing.T) {
 	go read()
 	select {
 	case <-initializing:
-	case <-time.After(5 * time.Second):
+	case <-time.After(safetyLimit):
 		t.Fatal("the first Read did not get as far as setting the transfer up")
 	}
 	defer func() {
@@ -308,7 +308,7 @@ func TestRejectWhileReadIsSettingUp(t *testing.T) {
 		}
 	}()
 
-	within(t, 5*time.Second, "Reject during the first Read", func() {
+	within(t, safetyLimit, "Reject during the first Read", func() {
 		if err := msg.Reject(); err == nil || err.Error() != rejectTooLateIs {
 			t.Errorf("Reject during the first Read returned %v", err)
 		}
@@ -332,7 +332,7 @@ func TestRejectWhileReadIsSettingUp(t *testing.T) {
 			if err != setupErr {
 				t.Fatalf("Read returned %v, want %v", err, setupErr)
 			}
-		case <-time.After(5 * time.Second):
+		case <-time.After(safetyLimit):
 			t.Fatal("a Read did not return after the transfer was set up")
 		}
 	}
@@ -430,7 +430,7 @@ func stalledRead(t *testing.T, ctx context.Context) (*IncomingMessage, <-chan er
 
 	// A write to a pipe returns once it has been read: the Read is now
 	// inside the record, waiting for more.
-	peerConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	peerConn.SetWriteDeadline(time.Now().Add(safetyLimit))
 	if _, err := peerConn.Write([]byte{0}); err != nil {
 		t.Fatalf("the first Read did not get as far as reading from the sender: %v", err)
 	}
@@ -444,8 +444,8 @@ func wantCanceled(t *testing.T, what string, errCh <-chan error) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("%s returned %v, want context.Canceled", what, err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatalf("%s still blocked 5s after the context was cancelled", what)
+	case <-time.After(safetyLimit):
+		t.Fatalf("%s still blocked after the context was cancelled", what)
 	}
 }
 
@@ -520,7 +520,7 @@ func TestCancelEndsEveryReadOfAStalledTransfer(t *testing.T) {
 	defer pw.Close()
 	first := bytes.Repeat([]byte("x"), 64*1024)
 
-	sendCtx, sendCancel := context.WithTimeout(context.Background(), 60*time.Second)
+	sendCtx, sendCancel := context.WithTimeout(context.Background(), safetyLimit)
 	defer sendCancel()
 	code, _, err := sender.SendFile(sendCtx, "file.txt", &sizedReader{r: pr, size: 10 * 1024 * 1024})
 	if err != nil {
@@ -528,7 +528,7 @@ func TestCancelEndsEveryReadOfAStalledTransfer(t *testing.T) {
 	}
 	go pw.Write(first)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), safetyLimit)
 	defer cancel()
 	msg, err := receiver.Receive(ctx, code)
 	if err != nil {
@@ -605,7 +605,7 @@ func TestTextMessageReadFromSeveralGoroutines(t *testing.T) {
 			}
 		})
 	}
-	together(t, 10*time.Second, "reading a text message", calls...)
+	together(t, safetyLimit, "reading a text message", calls...)
 
 	var all []string
 	for _, part := range got {
@@ -653,7 +653,7 @@ func TestReadRejectAndCancelTogetherOnRealOffers(t *testing.T) {
 			sender := Client{RendezvousURL: rs.WebSocketURL(), TransitRelayAddress: relayServer.addr}
 			receiver := Client{RendezvousURL: rs.WebSocketURL(), TransitRelayAddress: relayServer.addr}
 
-			sendCtx, sendCancel := context.WithTimeout(context.Background(), 60*time.Second)
+			sendCtx, sendCancel := context.WithTimeout(context.Background(), safetyLimit)
 			defer sendCancel()
 
 			var (
@@ -675,7 +675,7 @@ func TestReadRejectAndCancelTogetherOnRealOffers(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), safetyLimit)
 			defer cancel()
 			msg, err := receiver.Receive(ctx, code)
 			if err != nil {
@@ -701,7 +701,7 @@ func TestReadRejectAndCancelTogetherOnRealOffers(t *testing.T) {
 			if withCancel {
 				calls = append(calls, cancel)
 			}
-			together(t, 20*time.Second, "Read, Reject and cancel together", calls...)
+			together(t, safetyLimit, "Read, Reject and cancel together", calls...)
 
 			// At most one Reject is told that it rejected the offer,
 			// and then no Read was given any data, with or without a
@@ -733,7 +733,7 @@ func TestReadRejectAndCancelTogetherOnRealOffers(t *testing.T) {
 			// Whatever happened, the calls after it return, and the
 			// sender is not left waiting.
 			cancel()
-			within(t, 20*time.Second, "Read and Reject after the cancellation",
+			within(t, safetyLimit, "Read and Reject after the cancellation",
 				func() {
 					if n, err := msg.Read(make([]byte, 16)); err == nil || n != 0 {
 						t.Errorf("iteration %d: Read after the cancellation returned %d, %v", i, n, err)
@@ -749,7 +749,7 @@ func TestReadRejectAndCancelTogetherOnRealOffers(t *testing.T) {
 				if result.OK || result.Error == nil {
 					t.Fatalf("iteration %d: the sender reported %+v, want a failure", i, result)
 				}
-			case <-time.After(20 * time.Second):
+			case <-time.After(safetyLimit):
 				t.Fatalf("iteration %d: the sender reported nothing", i)
 			}
 		}()
@@ -788,7 +788,7 @@ func TestContextThatCallsRejectDoesNotDeadlockRead(t *testing.T) {
 	)
 	ctx.onErr = func() { rejectErr = msg.Reject() }
 
-	within(t, 5*time.Second, "a Read whose context calls Reject", func() {
+	within(t, safetyLimit, "a Read whose context calls Reject", func() {
 		if n, err := msg.Read(make([]byte, 16)); n != 0 || !isRejected(err) {
 			t.Errorf("Read returned %d, %v, want the rejection", n, err)
 		}
@@ -844,12 +844,12 @@ func TestFirstErrorThatEndsATransferStands(t *testing.T) {
 	// That Read has all the data and has not yet recorded the end.
 	select {
 	case <-gate.entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(safetyLimit):
 		t.Fatal("the Read did not get the data")
 	}
 
 	cancel()
-	within(t, 5*time.Second, "a Read after the cancellation", func() {
+	within(t, safetyLimit, "a Read after the cancellation", func() {
 		if n, err := msg.Read(make([]byte, size)); n != 0 || !errors.Is(err, context.Canceled) {
 			t.Errorf("the Read after the cancellation returned %d, %v, want context.Canceled", n, err)
 		}
@@ -861,7 +861,7 @@ func TestFirstErrorThatEndsATransferStands(t *testing.T) {
 		if got.n != size || got.err != nil {
 			t.Fatalf("the Read that had the data returned %d, %v, want the %d bytes", got.n, got.err, size)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(safetyLimit):
 		t.Fatal("the Read that had the data did not return")
 	}
 
@@ -924,7 +924,7 @@ func TestCancelledTransferIsNotAcknowledged(t *testing.T) {
 		}()
 		select {
 		case <-gate.entered:
-		case <-time.After(5 * time.Second):
+		case <-time.After(safetyLimit):
 			t.Fatal("the Read did not get the data")
 		}
 
@@ -944,7 +944,7 @@ func TestCancelledTransferIsNotAcknowledged(t *testing.T) {
 			if !ackOnEOF && (got.n != size || got.err != nil) {
 				t.Fatalf("AckOnEOF %v: the Read that had the data returned %d, %v", ackOnEOF, got.n, got.err)
 			}
-		case <-time.After(5 * time.Second):
+		case <-time.After(safetyLimit):
 			t.Fatalf("AckOnEOF %v: the Read is still trying to acknowledge a cancelled transfer", ackOnEOF)
 		}
 		select {
@@ -952,7 +952,7 @@ func TestCancelledTransferIsNotAcknowledged(t *testing.T) {
 			if err == nil {
 				t.Fatalf("AckOnEOF %v: the sender was sent an acknowledgement of a cancelled transfer", ackOnEOF)
 			}
-		case <-time.After(5 * time.Second):
+		case <-time.After(safetyLimit):
 			t.Fatalf("AckOnEOF %v: the connection was left open", ackOnEOF)
 		}
 		peerConn.Close()

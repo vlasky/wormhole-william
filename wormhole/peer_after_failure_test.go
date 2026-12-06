@@ -21,7 +21,7 @@ func runPeerErrorAfterFailure(t *testing.T, side, kind, how string, faultFirst b
 	testDisableLocalListener = true
 	defer func() { testDisableLocalListener = false }()
 	// far longer than the test: nothing here ends by a time limit
-	setTransitTimeouts(t, time.Minute, time.Minute)
+	setTransitTimeouts(t, farOff, farOff)
 
 	rs := rendezvousservertest.NewServer()
 	defer rs.Close()
@@ -51,7 +51,7 @@ func runPeerErrorAfterFailure(t *testing.T, side, kind, how string, faultFirst b
 		want = "TransferError: sender cancelled the transfer"
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*safetyLimit)
 	defer cancel()
 	peerCtx, peerCancel := context.WithCancel(ctx)
 	defer peerCancel()
@@ -89,7 +89,7 @@ func runPeerErrorAfterFailure(t *testing.T, side, kind, how string, faultFirst b
 		// anything that the other side sends from here on.
 		select {
 		case <-proxy.fired:
-		case <-time.After(20 * time.Second):
+		case <-time.After(safetyLimit):
 			t.Fatal("the transfer did not get as far as the answer")
 		}
 	} else if side == "sender" {
@@ -114,15 +114,15 @@ func runPeerErrorAfterFailure(t *testing.T, side, kind, how string, faultFirst b
 		if err == nil || err.Error() != want {
 			t.Fatalf("the %s returned %v, want %q", side, err, want)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatalf("the %s is still waiting 10s after the other side said that it had given up", side)
+	case <-time.After(safetyLimit):
+		t.Fatalf("the %s is still waiting after the other side said that it had given up", side)
 	}
 	if took := time.Since(cancelledAt); took > 5*time.Second {
 		t.Errorf("the %s took %v to act on the other side's error", side, took)
 	}
 	select {
 	case <-proxy.fired:
-	case <-time.After(5 * time.Second):
+	case <-time.After(safetyLimit):
 		t.Fatal("the transfer ended without the session having been made to fail")
 	}
 	<-theirs

@@ -36,7 +36,9 @@ type drivenServer struct {
 	syncs int
 }
 
-const drivenWait = 10 * time.Second
+// drivenWait is how long a test waits for what the client or the server is
+// sure to do. Like safetyLimit it is no measure of speed.
+const drivenWait = safetyLimit
 
 func newDrivenServer(t *testing.T) *drivenServer {
 	t.Helper()
@@ -400,7 +402,7 @@ func TestFailedSessionReportsTheReasonAndCanStillSayGoodbye(t *testing.T) {
 				// the close, and the time Close would wait is far
 				// longer than this test allows it.
 				defer func(orig time.Duration) { closeTimeout = orig }(closeTimeout)
-				closeTimeout = time.Minute
+				closeTimeout = 10 * time.Minute
 				wantErr(t, "Close", result(t, "Close", async(func() error { return c.Close(ctx, Errory) })), want)
 				if closeCmd := d.expect("close"); closeCmd["mood"] != "errory" {
 					t.Fatalf("the server got the close %v, want the mood errory", closeCmd)
@@ -605,7 +607,7 @@ func TestRefusedCloseEndsTheGoodbye(t *testing.T) {
 
 			// far longer than this test lets Close take
 			defer func(orig time.Duration) { closeTimeout = orig }(closeTimeout)
-			closeTimeout = time.Minute
+			closeTimeout = 10 * time.Minute
 
 			want := "rendezvous server error: no mailbox to close"
 			if failed {
@@ -652,7 +654,7 @@ func TestUndecodableMessageDuringCloseEndsIt(t *testing.T) {
 
 			// far longer than this test lets Close take
 			defer func(orig time.Duration) { closeTimeout = orig }(closeTimeout)
-			closeTimeout = time.Minute
+			closeTimeout = 10 * time.Minute
 
 			start := time.Now()
 			closing := async(func() error { return c.Close(ctx, Happy) })
@@ -669,7 +671,8 @@ func TestUndecodableMessageDuringCloseEndsIt(t *testing.T) {
 			if err == nil || !strings.HasPrefix(err.Error(), "JSON unmarshal: ") {
 				t.Fatalf("Close returned %v, want the server's message reported as unreadable", err)
 			}
-			if took := time.Since(start); took > 5*time.Second {
+			// well short of the limit
+			if took := time.Since(start); took > 30*time.Second {
 				t.Fatalf("Close took %v over a server that had stopped making sense", took)
 			}
 			select {
@@ -1112,7 +1115,7 @@ func TestManyRefusedAddsDoNotPileUp(t *testing.T) {
 		}
 	})
 	c := NewClient(url, "side-a", "superlatively-abbeys")
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), safetyLimit)
 	defer cancel()
 	if _, err := c.Connect(ctx); err != nil {
 		t.Fatal(err)

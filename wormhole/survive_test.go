@@ -69,7 +69,7 @@ func runSurvival(t *testing.T, rsURL, relayAddr, kind, who string, point surviva
 	sender := side("sender", point.sender)
 	receiver := side("receiver", point.receiver)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), safetyLimit)
 	defer cancel()
 
 	var once sync.Once
@@ -151,7 +151,7 @@ func runSurvival(t *testing.T, rsURL, relayAddr, kind, who string, point surviva
 	for _, proxy := range proxies {
 		select {
 		case <-proxy.fired:
-		case <-time.After(5 * time.Second):
+		case <-time.After(safetyLimit):
 			t.Fatal("the transfer ended without the session having been made to fail")
 		}
 	}

@@ -34,7 +34,7 @@ func listenLoopback(t *testing.T) net.Listener {
 // A sender tells the connections it did not choose "nevermind". A receiver
 // must not take such a connection for the chosen one.
 func TestConnectRefusesAConnectionTheSenderDidNotChoose(t *testing.T) {
-	setTransitTimeouts(t, 100*time.Millisecond, time.Minute)
+	setTransitTimeouts(t, 100*time.Millisecond, farOff)
 	transport := newFileTransport(make([]byte, 32), "test-app", "")
 
 	l := listenLoopback(t)
@@ -51,12 +51,12 @@ func TestConnectRefusesAConnectionTheSenderDidNotChoose(t *testing.T) {
 	}()
 
 	hint := transitHintsV1{Type: "direct-tcp-v1", Hostname: "127.0.0.1", Port: l.Addr().(*net.TCPAddr).Port}
-	wantNoConn(t, connectResult(context.Background(), transport, hint), 5*time.Second)
+	wantNoConn(t, connectResult(context.Background(), transport, hint), safetyLimit)
 }
 
 // A relay that answers a request with anything but "ok" is not used.
 func TestConnectRefusesARelayThatDoesNotSayOk(t *testing.T) {
-	setTransitTimeouts(t, 100*time.Millisecond, time.Minute)
+	setTransitTimeouts(t, 100*time.Millisecond, farOff)
 	transport := newFileTransport(make([]byte, 32), "test-app", "")
 
 	l := listenLoopback(t)
@@ -74,28 +74,28 @@ func TestConnectRefusesARelayThatDoesNotSayOk(t *testing.T) {
 	}()
 
 	hint := transitHintsV1{Hostname: "127.0.0.1", Port: l.Addr().(*net.TCPAddr).Port}
-	wantNoConn(t, connectResult(context.Background(), transport, relayOf(hint)), 5*time.Second)
+	wantNoConn(t, connectResult(context.Background(), transport, relayOf(hint)), safetyLimit)
 }
 
 // The wait for a relay to find the other side has its own, shorter limit:
 // a relay that never pairs is given up on long before a handshake would be.
 func TestRelayPairingHasItsOwnLimit(t *testing.T) {
 	origPair, origHandshake, origDirect := relayPairTimeout, transitHandshakeTimeout, directConnectTimeout
-	relayPairTimeout, transitHandshakeTimeout, directConnectTimeout = 100*time.Millisecond, time.Minute, 50*time.Millisecond
+	relayPairTimeout, transitHandshakeTimeout, directConnectTimeout = 100*time.Millisecond, farOff, 50*time.Millisecond
 	defer func() {
 		relayPairTimeout, transitHandshakeTimeout, directConnectTimeout = origPair, origHandshake, origDirect
 	}()
 
 	silent := newSilentListener(t)
 	transport := newFileTransport(make([]byte, 32), "test-app", "")
-	wantNoConn(t, connectResult(context.Background(), transport, silent.relayHint()), 3*time.Second)
+	wantNoConn(t, connectResult(context.Background(), transport, silent.relayHint()), safetyLimit)
 }
 
 // Once the relay has paired the two sides, the handshake gets the handshake's
 // limit, not what was left of the pairing's.
 func TestHandshakeThroughARelayGetsItsOwnLimit(t *testing.T) {
 	origPair, origHandshake, origDirect := relayPairTimeout, transitHandshakeTimeout, directConnectTimeout
-	relayPairTimeout, transitHandshakeTimeout, directConnectTimeout = 200*time.Millisecond, time.Minute, 50*time.Millisecond
+	relayPairTimeout, transitHandshakeTimeout, directConnectTimeout = time.Second, farOff, 50*time.Millisecond
 	defer func() {
 		relayPairTimeout, transitHandshakeTimeout, directConnectTimeout = origPair, origHandshake, origDirect
 	}()
@@ -123,25 +123,26 @@ func TestHandshakeThroughARelayGetsItsOwnLimit(t *testing.T) {
 			}
 		}
 		conn.Write([]byte("ok\n"))
-		// longer than the pairing limit
-		time.Sleep(600 * time.Millisecond)
+		// longer than the pairing limit, which is long enough for the
+		// pairing on loopback however busy the machine
+		time.Sleep(2 * time.Second)
 		conn.Write(transport.senderHandshakeHeader())
 		io.ReadFull(conn, make([]byte, len(transport.receiverHandshakeHeader())))
 		conn.Write([]byte("go\n"))
 	}()
 
 	hint := transitHintsV1{Hostname: "127.0.0.1", Port: l.Addr().(*net.TCPAddr).Port}
-	wantConn(t, connectResult(context.Background(), transport, relayOf(hint)), 5*time.Second)
+	wantConn(t, connectResult(context.Background(), transport, relayOf(hint)), safetyLimit)
 }
 
 // While a direct hint is answering, the relay is left alone.
 func TestConnectLeavesTheRelayAloneWhileDirectWorks(t *testing.T) {
-	setTransitTimeouts(t, 2*time.Second, time.Minute)
+	setTransitTimeouts(t, farOff, farOff)
 	transport := newFileTransport(make([]byte, 32), "test-app", "")
 	silent := newSilentListener(t)
 
 	direct := handshakePeer(t, transport, 0, 0)
-	wantConn(t, connectResult(context.Background(), transport, direct, silent.relayHint()), 5*time.Second)
+	wantConn(t, connectResult(context.Background(), transport, direct, silent.relayHint()), safetyLimit)
 
 	select {
 	case <-silent.accepted:
@@ -249,7 +250,7 @@ func TestAcceptSurvivesItsRelayWhenItCanBeReachedDirectly(t *testing.T) {
 				accepted.Close()
 			case err := <-errCh:
 				t.Fatalf("acceptConnection returned %v", err)
-			case <-time.After(5 * time.Second):
+			case <-time.After(safetyLimit):
 				t.Fatal("the direct connection was not accepted")
 			}
 		})
@@ -275,7 +276,7 @@ func TestAcceptReportsLostRelayWhenItsListenerWasNotOffered(t *testing.T) {
 	case conn := <-connCh:
 		conn.Close()
 		t.Fatal("got a connection")
-	case <-time.After(5 * time.Second):
+	case <-time.After(safetyLimit):
 		t.Fatal("acceptConnection still waiting 5s after the relay hung up")
 	}
 }
@@ -301,7 +302,7 @@ func TestAcceptReportsWrongHandshakeOnItsOnlyRelayConnection(t *testing.T) {
 	case conn := <-connCh:
 		conn.Close()
 		t.Fatal("a connection with the wrong handshake was accepted")
-	case <-time.After(5 * time.Second):
+	case <-time.After(safetyLimit):
 		t.Fatal("acceptConnection still waiting 5s after the wrong handshake")
 	}
 }
@@ -344,7 +345,7 @@ func TestRecordLengthLimitIs64MiBOfContent(t *testing.T) {
 func TestReceiverClosesTheTransitConnectionWhenTheTransferEnds(t *testing.T) {
 	peerSeesClose := func(t *testing.T, peerConn net.Conn) {
 		t.Helper()
-		peerConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		peerConn.SetReadDeadline(time.Now().Add(safetyLimit))
 		if _, err := io.Copy(io.Discard, peerConn); err != nil {
 			t.Fatalf("the sender's end did not see the connection closed: %v", err)
 		}
@@ -419,7 +420,7 @@ func TestCollectorAfterConnectionLoss(t *testing.T) {
 			if !errors.Is(err, lost) {
 				t.Fatalf("waiting for a %T returned %v, want the loss of the connection", want, err)
 			}
-		case <-time.After(2 * time.Second):
+		case <-time.After(safetyLimit):
 			t.Fatalf("waiting for a %T went on after the connection was lost", want)
 		}
 	}
@@ -451,7 +452,7 @@ func TestCollectorWithAHeldMessageStillReportsTheLoss(t *testing.T) {
 		if !errors.Is(err, lost) {
 			t.Fatalf("waiting for an offer returned %v, want the loss of the connection", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(safetyLimit):
 		t.Fatal("waiting for an offer went on after the connection was lost")
 	}
 }
@@ -509,10 +510,10 @@ func TestRejectClosesTheRendezvousConnection(t *testing.T) {
 	if err := msg.Reject(); err != nil {
 		t.Fatal(err)
 	}
-	wantSendFailure(t, resultCh, 5*time.Second)
+	wantSendFailure(t, resultCh, safetyLimit)
 
 	// neither context has been cancelled: Reject did this
-	waitForNoNewGoroutines(t, before, 3*time.Second)
+	waitForNoNewGoroutines(t, before, safetyLimit)
 }
 
 // A sender that cannot reach its relay says so; it does not go on without.
@@ -535,7 +536,7 @@ func TestSenderReportsAnUnreachableRelay(t *testing.T) {
 	}
 	go receiver.Receive(ctx, code)
 
-	if err := wantSendFailure(t, resultCh, 5*time.Second); !strings.Contains(err.Error(), "connect to transit relay") {
+	if err := wantSendFailure(t, resultCh, safetyLimit); !strings.Contains(err.Error(), "connect to transit relay") {
 		t.Fatalf("sender reported %v, want its relay", err)
 	}
 }
@@ -564,7 +565,7 @@ func TestSenderReleasesItsRelayWhenTheOfferIsRejected(t *testing.T) {
 	if err := msg.Reject(); err != nil {
 		t.Fatal(err)
 	}
-	wantSendFailure(t, resultCh, 5*time.Second)
+	wantSendFailure(t, resultCh, safetyLimit)
 	silent.waitClosed(t)
 }
 
@@ -615,7 +616,7 @@ func TestTellPeerOfFailureWording(t *testing.T) {
 			if got.Error == nil || *got.Error != want {
 				t.Fatalf("%v: the other side was told %v, want %q", err, got.Error, want)
 			}
-		case <-time.After(5 * time.Second):
+		case <-time.After(safetyLimit):
 			t.Fatalf("%v: nothing reached the other side", err)
 		}
 		c0.Close(bg, rendezvous.Happy)
@@ -691,5 +692,5 @@ func TestAcceptLeavesNothingBehindWhenRelayFailsAsItIsCancelled(t *testing.T) {
 		transport.close()
 		l.Close()
 	}
-	waitForNoNewGoroutines(t, before, 5*time.Second)
+	waitForNoNewGoroutines(t, before, safetyLimit)
 }

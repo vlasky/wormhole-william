@@ -87,7 +87,7 @@ func silentRelayTransfer(t *testing.T, ctx context.Context) (<-chan SendResult, 
 // A receiver that accepted the offer and is then cancelled has to tell the
 // sender, which is waiting for a connection that will not come.
 func TestSenderIsToldWhenReceiverIsCancelledWhileConnecting(t *testing.T) {
-	setTransitTimeouts(t, time.Minute, time.Minute)
+	setTransitTimeouts(t, farOff, farOff)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -99,7 +99,7 @@ func TestSenderIsToldWhenReceiverIsCancelledWhileConnecting(t *testing.T) {
 		t.Fatalf("Read returned %v, want context.Canceled", err)
 	}
 
-	err := wantSendFailure(t, resultCh, 5*time.Second)
+	err := wantSendFailure(t, resultCh, safetyLimit)
 	var fromPeer *peerError
 	if !errors.As(err, &fromPeer) || !strings.Contains(err.Error(), "cancelled") {
 		t.Fatalf("sender reported %q, want the receiver's cancellation", err)
@@ -118,11 +118,11 @@ func TestSenderIsToldWhenReceiverCannotConnect(t *testing.T) {
 		if err == nil {
 			t.Fatal("Read succeeded without a connection")
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Read still trying after 5s")
+	case <-time.After(safetyLimit):
+		t.Fatal("Read still trying")
 	}
 
-	err := wantSendFailure(t, resultCh, 5*time.Second)
+	err := wantSendFailure(t, resultCh, safetyLimit)
 	var fromPeer *peerError
 	if !errors.As(err, &fromPeer) || !strings.Contains(err.Error(), "receiver could not complete") {
 		t.Fatalf("sender reported %q, want the receiver's failure to connect", err)
@@ -132,6 +132,7 @@ func TestSenderIsToldWhenReceiverCannotConnect(t *testing.T) {
 // With no listener of its own, a sender whose relay connection ends has no
 // way left for the receiver to reach it, and must say so.
 func TestAcceptReportsLostRelayWhenItIsTheOnlyWayIn(t *testing.T) {
+	setTransitTimeouts(t, farOff, farOff)
 	testDisableLocalListener = true
 	defer func() { testDisableLocalListener = false }()
 
@@ -169,8 +170,8 @@ func TestAcceptReportsLostRelayWhenItIsTheOnlyWayIn(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "transit relay") {
 			t.Fatalf("acceptConnection returned %v, want a transit relay error", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("acceptConnection still waiting 5s after the relay hung up")
+	case <-time.After(safetyLimit):
+		t.Fatal("acceptConnection still waiting after the relay hung up")
 	}
 }
 
@@ -204,7 +205,7 @@ func TestNegativeOfferSizeIsRejected(t *testing.T) {
 		t.Fatalf("Receive returned %v, want a negative size error", err)
 	}
 
-	sendErr := wantSendFailure(t, resultCh, 5*time.Second)
+	sendErr := wantSendFailure(t, resultCh, safetyLimit)
 	if !strings.Contains(sendErr.Error(), "negative size") {
 		t.Fatalf("sender reported %q, want the receiver's refusal", sendErr)
 	}
@@ -234,7 +235,7 @@ func TestSenderReportsDataThatDoesNotMatchTheOffer(t *testing.T) {
 				readErr <- err
 			}()
 
-			sendErr := wantSendFailure(t, resultCh, 5*time.Second)
+			sendErr := wantSendFailure(t, resultCh, safetyLimit)
 			if !strings.Contains(sendErr.Error(), tc.want) {
 				t.Fatalf("sender reported %q, want it to say the data is %s", sendErr, tc.name)
 			}
@@ -244,8 +245,8 @@ func TestSenderReportsDataThatDoesNotMatchTheOffer(t *testing.T) {
 				if err == nil {
 					t.Fatal("receiver reported success")
 				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("receiver still waiting 5s after the sender gave up")
+			case <-time.After(safetyLimit):
+				t.Fatal("receiver still waiting after the sender gave up")
 			}
 		})
 	}
@@ -362,7 +363,7 @@ func TestAckOnEOFReadReportsEOFItself(t *testing.T) {
 	}
 	select {
 	case <-acked:
-	case <-time.After(5 * time.Second):
+	case <-time.After(safetyLimit):
 		t.Fatal("no acknowledgement after the Read that reported the end")
 	}
 }
@@ -370,6 +371,7 @@ func TestAckOnEOFReadReportsEOFItself(t *testing.T) {
 // A sender with only a relay, whose relay pairs it with something that
 // then fails the handshake, has no way left to be reached.
 func TestAcceptReportsFailedHandshakeOnItsOnlyRelayConnection(t *testing.T) {
+	setTransitTimeouts(t, farOff, farOff)
 	testDisableLocalListener = true
 	defer func() { testDisableLocalListener = false }()
 
@@ -405,8 +407,8 @@ func TestAcceptReportsFailedHandshakeOnItsOnlyRelayConnection(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "transit relay") {
 			t.Fatalf("acceptConnection returned %v, want a transit relay error", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("acceptConnection still waiting 5s after the handshake failed")
+	case <-time.After(safetyLimit):
+		t.Fatal("acceptConnection still waiting after the handshake failed")
 	}
 }
 
@@ -542,7 +544,7 @@ func TestAckOnEOFWaitsForTheReadThatReturnsEOF(t *testing.T) {
 		if !result.OK {
 			t.Fatalf("sender reported %v", result.Error)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(safetyLimit):
 		t.Fatal("sender reported nothing after the acknowledgement")
 	}
 }
@@ -579,7 +581,7 @@ func TestAckOnEOFLetsTheReceiverFailTheTransferAtTheEnd(t *testing.T) {
 	}
 	cancel()
 
-	wantSendFailure(t, resultCh, 5*time.Second)
+	wantSendFailure(t, resultCh, safetyLimit)
 
 	if _, err := msg.Read(make([]byte, 1)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Read after the cancel returned %v, want context.Canceled", err)
@@ -606,7 +608,7 @@ func TestAckOnEOFWithEmptyAndSmallFiles(t *testing.T) {
 			if !result.OK {
 				t.Fatalf("size %d: sender reported %v", size, result.Error)
 			}
-		case <-time.After(5 * time.Second):
+		case <-time.After(safetyLimit):
 			t.Fatalf("size %d: sender reported nothing", size)
 		}
 	}
@@ -672,7 +674,7 @@ func TestAcceptKeepsARelayConnectionThatWasPairedEarly(t *testing.T) {
 // A sender that is cancelled while the receiver is trying to reach it says
 // so, and the receiver stops trying at once.
 func TestReceiverIsToldWhenSenderIsCancelledWhileConnecting(t *testing.T) {
-	setTransitTimeouts(t, time.Minute, time.Minute)
+	setTransitTimeouts(t, farOff, farOff)
 	testDisableLocalListener = true
 	defer func() { testDisableLocalListener = false }()
 
@@ -706,7 +708,7 @@ func TestReceiverIsToldWhenSenderIsCancelledWhileConnecting(t *testing.T) {
 	silent.waitAccepted(t)
 	sendCancel()
 
-	if err := wantSendFailure(t, resultCh, 5*time.Second); !errors.Is(err, context.Canceled) {
+	if err := wantSendFailure(t, resultCh, safetyLimit); !errors.Is(err, context.Canceled) {
 		t.Fatalf("sender reported %v, want context.Canceled", err)
 	}
 	select {
@@ -715,8 +717,8 @@ func TestReceiverIsToldWhenSenderIsCancelledWhileConnecting(t *testing.T) {
 		if !errors.As(err, &fromPeer) || !strings.Contains(err.Error(), "sender cancelled") {
 			t.Fatalf("Read returned %v, want the sender's cancellation", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("receiver still trying 5s after the sender was cancelled")
+	case <-time.After(safetyLimit):
+		t.Fatal("receiver still trying after the sender was cancelled")
 	}
 }
 
@@ -744,7 +746,7 @@ func TestSenderIsToldWhenAnOfferIsAbandoned(t *testing.T) {
 	}
 	cancel()
 
-	err = wantSendFailure(t, resultCh, 5*time.Second)
+	err = wantSendFailure(t, resultCh, safetyLimit)
 	var fromPeer *peerError
 	if !errors.As(err, &fromPeer) || !strings.Contains(err.Error(), "receiver cancelled") {
 		t.Fatalf("sender reported %v, want the receiver's cancellation", err)
@@ -764,7 +766,7 @@ func TestReadAfterRejectIsAnError(t *testing.T) {
 	if _, err := msg.Read(make([]byte, 4)); err == nil || err == io.EOF {
 		t.Fatalf("Read after Reject returned %v, want an error", err)
 	}
-	wantSendFailure(t, resultCh, 5*time.Second)
+	wantSendFailure(t, resultCh, safetyLimit)
 }
 
 // errAfterData returns its data together with an error, as a Reader may.
@@ -810,7 +812,7 @@ func TestSenderReportsAnErrorFromItsSource(t *testing.T) {
 	}
 	go io.ReadAll(msg)
 
-	if err := wantSendFailure(t, resultCh, 5*time.Second); !errors.Is(err, diskErr) {
+	if err := wantSendFailure(t, resultCh, safetyLimit); !errors.Is(err, diskErr) {
 		t.Fatalf("sender reported %v, want the error from its source", err)
 	}
 }
@@ -847,7 +849,7 @@ func TestRejectAfterCancelAlwaysSucceeds(t *testing.T) {
 			t.Fatalf("run %d: Reject returned %v", i, err)
 		}
 
-		wantSendFailure(t, resultCh, 5*time.Second)
+		wantSendFailure(t, resultCh, safetyLimit)
 		sendCancel()
 	}
 }
@@ -959,7 +961,7 @@ func TestSenderIsToldWhenReceiverIsCancelledBeforeTheOffer(t *testing.T) {
 	// The key exchange is over once the sender gets to its relay.
 	select {
 	case <-dialling:
-	case <-time.After(5 * time.Second):
+	case <-time.After(safetyLimit):
 		t.Fatal("the sender never got as far as its relay")
 	}
 	time.Sleep(200 * time.Millisecond)
@@ -971,7 +973,7 @@ func TestSenderIsToldWhenReceiverIsCancelledBeforeTheOffer(t *testing.T) {
 	// The sender now gets on with its offer, and finds what the receiver
 	// said in place of an answer.
 	close(release)
-	err = wantSendFailure(t, resultCh, 5*time.Second)
+	err = wantSendFailure(t, resultCh, safetyLimit)
 	var fromPeer *peerError
 	if !errors.As(err, &fromPeer) || !strings.Contains(err.Error(), "receiver cancelled") {
 		t.Fatalf("sender reported %v, want the receiver's cancellation", err)
@@ -1009,7 +1011,7 @@ func TestGoodbyeSurvivesACancelRightAfterTheResult(t *testing.T) {
 			recvErr <- err
 		}()
 
-		wantSendFailure(t, resultCh, 5*time.Second)
+		wantSendFailure(t, resultCh, safetyLimit)
 		sendCancel()
 
 		select {
@@ -1018,7 +1020,7 @@ func TestGoodbyeSurvivesACancelRightAfterTheResult(t *testing.T) {
 			if !errors.As(err, &fromPeer) || !strings.Contains(err.Error(), "sender could not complete") {
 				t.Fatalf("run %d: Receive returned %v, want the sender's failure", i, err)
 			}
-		case <-time.After(5 * time.Second):
+		case <-time.After(safetyLimit):
 			t.Fatalf("run %d: the receiver was not told that the sender had failed", i)
 		}
 	}
@@ -1130,11 +1132,13 @@ func TestCancelWhileSettingUpAnEmptyFileIsNotACleanEnd(t *testing.T) {
 	// to the rendezvous server, which does not answer.
 	select {
 	case <-closing:
-	case <-time.After(5 * time.Second):
+	case <-time.After(safetyLimit):
 		t.Fatal("the receiver did not close its rendezvous connection")
 	}
 	cancel()
 
+	// Short of the ten seconds that the unanswered close is given, which
+	// is what a Read that waited for it would take: this is a measure.
 	select {
 	case err := <-readErr:
 		if !errors.Is(err, context.Canceled) {
@@ -1143,7 +1147,7 @@ func TestCancelWhileSettingUpAnEmptyFileIsNotACleanEnd(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Read still blocked 5s after the context was cancelled")
 	}
-	wantSendFailure(t, resultCh, 5*time.Second)
+	wantSendFailure(t, resultCh, safetyLimit)
 }
 
 // addRefusingProxy stands between a client and the rendezvous server at url
@@ -1222,7 +1226,7 @@ func TestSenderReportsTheServerRefusingItsMessages(t *testing.T) {
 			sender := Client{RendezvousURL: addRefusingProxy(t, rs.WebSocketURL(), reason, refuse)}
 			receiver := Client{RendezvousURL: rs.WebSocketURL()}
 
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), safetyLimit)
 			defer cancel()
 			code, resultCh, err := sender.SendText(ctx, "hello")
 			if err != nil {
@@ -1242,7 +1246,7 @@ func TestSenderReportsTheServerRefusingItsMessages(t *testing.T) {
 				<-recvDone
 			}()
 
-			err = wantSendFailure(t, resultCh, 15*time.Second)
+			err = wantSendFailure(t, resultCh, safetyLimit)
 			if want := "rendezvous server error: " + reason; err.Error() != want {
 				t.Fatalf("sender reported %v, want %q", err, want)
 			}
@@ -1273,7 +1277,7 @@ func TestReceiverReportsTheServerRefusingItsMessages(t *testing.T) {
 				<-resultCh
 			}()
 
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), safetyLimit)
 			defer cancel()
 			msg, err := receiver.Receive(ctx, code)
 			if err == nil {

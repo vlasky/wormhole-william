@@ -60,7 +60,7 @@ func (s *silentListener) waitAccepted(t *testing.T) {
 	t.Helper()
 	select {
 	case <-s.accepted:
-	case <-time.After(2 * time.Second):
+	case <-time.After(safetyLimit):
 		t.Fatal("no connection reached the silent host")
 	}
 }
@@ -69,7 +69,7 @@ func (s *silentListener) waitClosed(t *testing.T) {
 	t.Helper()
 	select {
 	case <-s.closed:
-	case <-time.After(2 * time.Second):
+	case <-time.After(safetyLimit):
 		t.Fatal("the connection to the silent host was left open")
 	}
 }
@@ -183,21 +183,21 @@ func wantNoConn(t *testing.T, done <-chan net.Conn, within time.Duration) {
 // handshake does this: some firewalls and proxies, or an unrelated machine
 // at the same private address on the receiver's network.
 func TestConnectGivesUpOnSilentPeer(t *testing.T) {
-	setTransitTimeouts(t, time.Minute, 100*time.Millisecond)
+	setTransitTimeouts(t, farOff, 100*time.Millisecond)
 	silent := newSilentListener(t)
 	transport := newFileTransport(make([]byte, 32), "test-app", "")
 
-	wantNoConn(t, connectResult(context.Background(), transport, silent.hint()), 5*time.Second)
+	wantNoConn(t, connectResult(context.Background(), transport, silent.hint()), safetyLimit)
 	silent.waitClosed(t)
 }
 
 // The same for a relay that accepts the connection and never answers.
 func TestConnectGivesUpOnSilentRelay(t *testing.T) {
-	setTransitTimeouts(t, time.Minute, 100*time.Millisecond)
+	setTransitTimeouts(t, farOff, 100*time.Millisecond)
 	silent := newSilentListener(t)
 	transport := newFileTransport(make([]byte, 32), "test-app", "")
 
-	wantNoConn(t, connectResult(context.Background(), transport, silent.relayHint()), 5*time.Second)
+	wantNoConn(t, connectResult(context.Background(), transport, silent.relayHint()), safetyLimit)
 	silent.waitClosed(t)
 }
 
@@ -247,12 +247,12 @@ func relayStandIn(t *testing.T, transport *fileTransport) transitHintsV1 {
 // it is tried once the direct hints have had their time, while the silent
 // host is still being waited on.
 func TestConnectTriesRelayWhileDirectHintIsSilent(t *testing.T) {
-	setTransitTimeouts(t, 100*time.Millisecond, time.Minute)
+	setTransitTimeouts(t, 100*time.Millisecond, farOff)
 	silent := newSilentListener(t)
 	transport := newFileTransport(make([]byte, 32), "test-app", "")
 	relayHint := relayOf(relayStandIn(t, transport))
 
-	wantConn(t, connectResult(context.Background(), transport, silent.hint(), relayHint), 5*time.Second)
+	wantConn(t, connectResult(context.Background(), transport, silent.hint(), relayHint), safetyLimit)
 	silent.waitClosed(t)
 }
 
@@ -269,24 +269,28 @@ func TestConnectAllowsSlowPeer(t *testing.T) {
 		{"slow to confirm", 0, 400 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setTransitTimeouts(t, 100*time.Millisecond, 10*time.Second)
+			setTransitTimeouts(t, 100*time.Millisecond, farOff)
 			transport := newFileTransport(make([]byte, 32), "test-app", "")
 			hint := handshakePeer(t, transport, tc.beforeStart, tc.beforeGo)
 
-			wantConn(t, connectResult(context.Background(), transport, hint), 5*time.Second)
+			wantConn(t, connectResult(context.Background(), transport, hint), safetyLimit)
 		})
 	}
 }
 
 // The handshake's time limit must not stay on the connection: the transfer
 // that follows has none, and a sender may pause for longer than that.
+//
+// The limit is long enough for a handshake on loopback however busy the
+// machine, and a deadline left from it would have been set before connect
+// returned, so it would pass within the limit of that.
 func TestConnectLeavesNoDeadlineOnTheConnection(t *testing.T) {
-	const handshakeLimit = 500 * time.Millisecond
-	setTransitTimeouts(t, time.Minute, handshakeLimit)
+	const handshakeLimit = time.Second
+	setTransitTimeouts(t, farOff, handshakeLimit)
 	transport := newFileTransport(make([]byte, 32), "test-app", "")
 	hint := handshakePeer(t, transport, 0, 0)
 
-	conn := wantConn(t, connectResult(context.Background(), transport, hint), 5*time.Second)
+	conn := wantConn(t, connectResult(context.Background(), transport, hint), safetyLimit)
 
 	readDone := make(chan error, 1)
 	go func() {
@@ -296,15 +300,15 @@ func TestConnectLeavesNoDeadlineOnTheConnection(t *testing.T) {
 	select {
 	case err := <-readDone:
 		t.Fatalf("read on the established connection ended: %v", err)
-	case <-time.After(3 * handshakeLimit):
-		// still waiting for data, well past the handshake's limit
+	case <-time.After(handshakeLimit + handshakeLimit/2):
+		// still waiting for data, past any deadline the handshake left
 	}
 }
 
 // When every direct hint has failed there is nothing to wait for: the relay
 // is tried at once, not after the time the direct hints were given.
 func TestConnectTriesRelayAsSoonAsDirectHintsFail(t *testing.T) {
-	setTransitTimeouts(t, time.Minute, time.Minute)
+	setTransitTimeouts(t, farOff, farOff)
 	transport := newFileTransport(make([]byte, 32), "test-app", "")
 
 	// A port nothing listens on: the connection is refused.
@@ -317,18 +321,18 @@ func TestConnectTriesRelayAsSoonAsDirectHintsFail(t *testing.T) {
 
 	relayHint := relayOf(relayStandIn(t, transport))
 
-	wantConn(t, connectResult(context.Background(), transport, refused, relayHint), 5*time.Second)
+	wantConn(t, connectResult(context.Background(), transport, refused, relayHint), safetyLimit)
 }
 
 // A silent host among the hints must not cost the transfer the good one, or
 // keep it waiting once the good one has connected.
 func TestConnectPrefersWorkingPeerOverSilentOne(t *testing.T) {
-	setTransitTimeouts(t, time.Minute, time.Minute)
+	setTransitTimeouts(t, farOff, farOff)
 	silent := newSilentListener(t)
 	transport := newFileTransport(make([]byte, 32), "test-app", "")
 	good := handshakePeer(t, transport, 0, 0)
 
-	wantConn(t, connectResult(context.Background(), transport, silent.hint(), good), 5*time.Second)
+	wantConn(t, connectResult(context.Background(), transport, silent.hint(), good), safetyLimit)
 
 	// If the good peer won before the silent host was even reached, that
 	// attempt was cancelled while connecting and there is nothing to
@@ -349,7 +353,7 @@ func TestConnectStopsWhenCancelled(t *testing.T) {
 			name = "relay"
 		}
 		t.Run(name, func(t *testing.T) {
-			setTransitTimeouts(t, time.Minute, time.Minute)
+			setTransitTimeouts(t, farOff, farOff)
 			silent := newSilentListener(t)
 			transport := newFileTransport(make([]byte, 32), "test-app", "")
 
@@ -365,7 +369,7 @@ func TestConnectStopsWhenCancelled(t *testing.T) {
 			silent.waitAccepted(t)
 			cancel()
 
-			wantNoConn(t, done, 5*time.Second)
+			wantNoConn(t, done, safetyLimit)
 			silent.waitClosed(t)
 		})
 	}
@@ -399,13 +403,13 @@ func TestSendStopsDialingRelayWhenCancelled(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	recvCtx, recvCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	recvCtx, recvCancel := context.WithTimeout(context.Background(), safetyLimit)
 	defer recvCancel()
 	go receiver.Receive(recvCtx, code)
 
 	select {
 	case <-dialling:
-	case <-time.After(5 * time.Second):
+	case <-time.After(safetyLimit):
 		t.Fatal("the sender never tried to reach its relay")
 	}
 	cancel()
@@ -415,8 +419,8 @@ func TestSendStopsDialingRelayWhenCancelled(t *testing.T) {
 		if !errors.Is(result.Error, context.Canceled) {
 			t.Fatalf("send reported %v, want context.Canceled", result.Error)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("sender still busy 5s after it was cancelled")
+	case <-time.After(safetyLimit):
+		t.Fatal("sender still busy after it was cancelled")
 	}
 }
 
@@ -426,7 +430,7 @@ func TestSendStopsDialingRelayWhenCancelled(t *testing.T) {
 func TestReceiveCancelWhileConnecting(t *testing.T) {
 	testDisableLocalListener = true
 	defer func() { testDisableLocalListener = false }()
-	setTransitTimeouts(t, time.Minute, time.Minute)
+	setTransitTimeouts(t, farOff, farOff)
 
 	rs := rendezvousservertest.NewServer()
 	defer rs.Close()
@@ -469,8 +473,8 @@ func TestReceiveCancelWhileConnecting(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("Read returned %v, want context.Canceled", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Read still blocked 5s after the context was cancelled")
+	case <-time.After(safetyLimit):
+		t.Fatal("Read still blocked after the context was cancelled")
 	}
 
 	// A further Read reports the same thing rather than using a transfer
@@ -530,8 +534,8 @@ func TestReceiveCancelWhileSenderIsStalled(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("Read returned %v, want context.Canceled", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Read still blocked 5s after the context was cancelled")
+	case <-time.After(safetyLimit):
+		t.Fatal("Read still blocked after the context was cancelled")
 	}
 }
 
@@ -550,7 +554,7 @@ func TestReadAgainAfterFailedConnect(t *testing.T) {
 	sender := Client{RendezvousURL: rs.WebSocketURL(), TransitRelayAddress: relayAddr}
 	receiver := Client{RendezvousURL: rs.WebSocketURL(), TransitRelayAddress: relayAddr}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), safetyLimit)
 	defer cancel()
 
 	code, _, err := sender.SendFile(ctx, "file.txt", bytes.NewReader([]byte("data")))

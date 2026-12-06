@@ -52,7 +52,7 @@ func TestSenderRejectsMalformedPake(t *testing.T) {
 			rs := rendezvousservertest.NewServer()
 			defer rs.Close()
 
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), safetyLimit)
 			defer cancel()
 
 			sender := Client{RendezvousURL: rs.WebSocketURL()}
@@ -72,7 +72,7 @@ func TestSenderRejectsMalformedPake(t *testing.T) {
 				if !strings.Contains(result.Error.Error(), tc.want) {
 					t.Fatalf("sender reported %v, want %q", result.Error, tc.want)
 				}
-			case <-time.After(5 * time.Second):
+			case <-time.After(safetyLimit):
 				t.Fatal("sender never reported a result")
 			}
 		})
@@ -85,7 +85,7 @@ func TestReceiverRejectsMalformedPake(t *testing.T) {
 			rs := rendezvousservertest.NewServer()
 			defer rs.Close()
 
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), safetyLimit)
 			defer cancel()
 
 			code := "7-guitarist-revenge"
@@ -104,7 +104,7 @@ func TestReceiverRejectsMalformedPake(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), tc.want) {
 					t.Fatalf("Receive returned %v, want %q", err, tc.want)
 				}
-			case <-time.After(5 * time.Second):
+			case <-time.After(safetyLimit):
 				t.Fatal("receiver never returned")
 			}
 		})

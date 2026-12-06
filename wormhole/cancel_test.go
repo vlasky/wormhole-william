@@ -47,7 +47,7 @@ func TestSendReportsCancelWhileWaitingForAnswer(t *testing.T) {
 			if !errors.Is(result.Error, context.Canceled) {
 				t.Errorf("run %d: sender reported %v, want context.Canceled", i, result.Error)
 			}
-		case <-time.After(5 * time.Second):
+		case <-time.After(safetyLimit):
 			t.Fatalf("run %d: sender reported nothing after its context was cancelled", i)
 		}
 
@@ -86,7 +86,7 @@ func TestReceiveReportsCancelWhileWaitingForPeer(t *testing.T) {
 		// it has sent its part and is now waiting for ours.
 		select {
 		case <-holder.MsgChan(context.Background()):
-		case <-time.After(5 * time.Second):
+		case <-time.After(safetyLimit):
 			t.Fatalf("run %d: the receiver never started the key exchange", i)
 		}
 		cancel()
@@ -96,8 +96,8 @@ func TestReceiveReportsCancelWhileWaitingForPeer(t *testing.T) {
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("run %d: Receive returned %v, want context.Canceled", i, err)
 			}
-		case <-time.After(5 * time.Second):
-			t.Fatalf("run %d: Receive still waiting 5s after it was cancelled", i)
+		case <-time.After(safetyLimit):
+			t.Fatalf("run %d: Receive still waiting after it was cancelled", i)
 		}
 		holder.Close(context.Background(), rendezvous.Happy)
 	}

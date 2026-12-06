@@ -521,7 +521,7 @@ func TestPendingSendCancelable(t *testing.T) {
 
 	select {
 	case <-msgs:
-	case <-time.After(5 * time.Second):
+	case <-time.After(safetyLimit):
 		t.Fatal("timeout waiting for c0 to send a message")
 	}
 
@@ -535,7 +535,7 @@ func TestPendingSendCancelable(t *testing.T) {
 		if result.Error == nil {
 			t.Fatalf("Expected cancellation error")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(safetyLimit):
 		// log all goroutines
 		pprof.Lookup("goroutine").WriteTo(os.Stderr, 1)
 		t.Fatalf("Wait for result timed out")
@@ -608,7 +608,7 @@ func TestPendingRecvCancelable(t *testing.T) {
 
 	select {
 	case <-msgs:
-	case <-time.After(5 * time.Second):
+	case <-time.After(safetyLimit):
 		t.Fatal("timeout waiting for c0 to send a message")
 	}
 
@@ -619,7 +619,7 @@ func TestPendingRecvCancelable(t *testing.T) {
 		if gotErr == nil {
 			t.Fatalf("Expected an error but got none")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(safetyLimit):
 		// log all goroutines
 		pprof.Lookup("goroutine").WriteTo(os.Stderr, 1)
 		t.Fatalf("Timeout waiting for recv cancel")
@@ -836,7 +836,7 @@ func TestSendRecvEmptyFileViaRelay(t *testing.T) {
 }
 
 func TestDontHangOnDuplicateAddressHints(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), safetyLimit)
 	defer cancel()
 
 	go func() {
