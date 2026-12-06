@@ -1,3 +1,5 @@
+//go:build harness
+
 package wormhole
 
 // What a hostile server or peer can make a transfer cost by sending a

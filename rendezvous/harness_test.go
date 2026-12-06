@@ -1,3 +1,5 @@
+//go:build harness
+
 package rendezvous
 
 // A fault-injection harness for the rendezvous client alone.

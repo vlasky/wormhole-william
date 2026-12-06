@@ -1,3 +1,5 @@
+//go:build harness
+
 package wormhole
 
 // Fuzz tests for everything that parses bytes from the other side, a relay

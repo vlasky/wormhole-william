@@ -1,3 +1,5 @@
+//go:build harness
+
 package wormhole
 
 // Everything in the transfer harness (harness_test.go, harness_pairs_test.go

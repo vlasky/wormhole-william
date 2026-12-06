@@ -1,0 +1,98 @@
+name: Harness
+# The fault-injection harness, the race detector and the fuzz targets.
+# These take longer than the main workflow allows, so they have their own.
+on:
+  push:
+    branches: ['wip/harness']
+  workflow_dispatch:
+
+jobs:
+  race:
+    name: Race detector
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: Suite and default harness sample under the race detector
+        run: go test -race -count=1 -tags harness -p 1 -timeout 25m ./...
+        env:
+          WORMHOLE_HARNESS_SLOW: "3"
+
+  matrix:
+    name: Matrix (${{ matrix.kind }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [text, file, dir, empty, reject]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: Full transfer matrix for one kind of transfer
+        run: go test -race -count=1 -tags harness -run 'TestHarnessMatrix|TestHarnessStepTables' -timeout 55m ./wormhole
+        env:
+          WORMHOLE_HARNESS_FULL: "1"
+          WORMHOLE_HARNESS_PARALLEL: "4"
+          WORMHOLE_HARNESS_SLOW: "3"
+          WORMHOLE_HARNESS_ONLY: "^${{ matrix.kind }}/"
+          WORMHOLE_HARNESS_REPORT: ${{ runner.temp }}/matrix-${{ matrix.kind }}.tsv
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: matrix-${{ matrix.kind }}
+          path: ${{ runner.temp }}/matrix-${{ matrix.kind }}.tsv
+          if-no-files-found: ignore
+
+  rendezvous:
+    name: Rendezvous harness, pairs and floods
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: Full rendezvous harness
+        run: go test -race -count=1 -tags harness -run TestHarness -timeout 50m ./rendezvous
+        env:
+          WORMHOLE_HARNESS_FULL: "1"
+          WORMHOLE_HARNESS_SLOW: "3"
+      - name: Pairs and floods for transfers
+        run: go test -race -count=1 -tags harness -run 'TestHarnessPairs|Flood' -timeout 45m ./wormhole
+        env:
+          WORMHOLE_HARNESS_FULL: "1"
+          WORMHOLE_HARNESS_SLOW: "3"
+
+  fuzz:
+    name: Fuzz (${{ matrix.target.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { pkg: ./wormhole, name: FuzzPake }
+          - { pkg: ./wormhole, name: FuzzReadRecord }
+          - { pkg: ./wormhole, name: FuzzRecordRoundTrip }
+          - { pkg: ./wormhole, name: FuzzMailboxBody }
+          - { pkg: ./wormhole, name: FuzzMailboxMessage }
+          - { pkg: ./wormhole, name: FuzzTransitHints }
+          - { pkg: ./wormhole, name: FuzzCode }
+          - { pkg: ./wormhole, name: FuzzRelayAddress }
+          - { pkg: ./wormhole, name: FuzzReceiveOffer }
+          - { pkg: ./rendezvous, name: FuzzServerFrames }
+          - { pkg: ./rendezvous, name: FuzzServerFrameHandlers }
+          - { pkg: ./internal/gospake2, name: FuzzFinish }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: Fuzz for two minutes
+        run: go test -tags harness ${{ matrix.target.pkg }} -run '^$' -fuzz '^${{ matrix.target.name }}$' -fuzztime 120s

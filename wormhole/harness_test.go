@@ -1,3 +1,5 @@
+//go:build harness
+
 package wormhole
 
 // A fault-injection harness for whole transfers.
