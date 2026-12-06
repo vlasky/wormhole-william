@@ -7,14 +7,12 @@ import (
 	"io"
 	"log"
 	"math"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"reflect"
 	"strconv"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -207,13 +205,12 @@ func (ts *TestServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		prepareServerMsg(msg)
 		sendMu.Lock()
 		defer sendMu.Unlock()
-		err := c.WriteJSON(msg)
-		if errors.Is(err, net.ErrClosed) || errors.Is(err, websocket.ErrCloseSent) ||
-			errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) {
-			return
-		} else if err != nil {
-			panic(err)
-		}
+		// A client that has gone away is not this server's fault, and
+		// how the failed write is reported differs between systems
+		// (Windows has its own error numbers), so no error is singled
+		// out. A panic here would end the whole test run when it is in
+		// the goroutine that passes on mailbox messages.
+		c.WriteJSON(msg)
 	}
 
 	welcome := &msgs.Welcome{
