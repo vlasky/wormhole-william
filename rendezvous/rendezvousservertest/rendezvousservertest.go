@@ -68,14 +68,46 @@ type mailbox struct {
 	sync.Mutex
 	claimCount int
 	msgs       []mboxMsg
-	clients    map[string]chan mboxMsg
+	clients    map[string]*listener
 }
 
 func newMailbox() *mailbox {
 	return &mailbox{
 		msgs:    make([]mboxMsg, 0, 4),
-		clients: make(map[string]chan mboxMsg),
+		clients: make(map[string]*listener),
 	}
+}
+
+// listener queues the messages added to a mailbox for one connection that
+// has it open. Adding never waits for the connection and never drops a
+// message, however slow the client is to read.
+type listener struct {
+	mu    sync.Mutex
+	queue []mboxMsg
+	// wake has a value when the queue may have something in it.
+	wake chan struct{}
+}
+
+func newListener() *listener {
+	return &listener{wake: make(chan struct{}, 1)}
+}
+
+func (l *listener) push(msg mboxMsg) {
+	l.mu.Lock()
+	l.queue = append(l.queue, msg)
+	l.mu.Unlock()
+	select {
+	case l.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (l *listener) take() []mboxMsg {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	q := l.queue
+	l.queue = nil
+	return q
 }
 
 func (m *mailbox) Add(side string, addMsg *msgs.Add) {
@@ -90,12 +122,8 @@ func (m *mailbox) Add(side string, addMsg *msgs.Add) {
 
 	m.msgs = append(m.msgs, msg)
 
-	for side, c := range m.clients {
-		select {
-		case c <- msg:
-		case <-time.After(1 * time.Second):
-			log.Printf("Send to %s timed out", side)
-		}
+	for _, l := range m.clients {
+		l.push(msg)
 	}
 }
 
@@ -213,6 +241,10 @@ func (ts *TestServer) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	var sideID string
 	var openMailbox *mailbox
+	// done ends the passing on of mailbox messages when the connection
+	// ends.
+	done := make(chan struct{})
+	defer close(done)
 
 	defer func() {
 		if sideID != "" && openMailbox != nil {
@@ -348,10 +380,10 @@ func (ts *TestServer) handleWS(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 
-			msgChan := make(chan mboxMsg)
+			l := newListener()
 
 			mbox.Lock()
-			mbox.clients[sideID] = msgChan
+			mbox.clients[sideID] = l
 			pendingMsgs := make([]mboxMsg, len(mbox.msgs))
 			copy(pendingMsgs, mbox.msgs)
 			mbox.Unlock()
@@ -366,13 +398,20 @@ func (ts *TestServer) handleWS(w http.ResponseWriter, r *http.Request) {
 			}
 
 			go func() {
-				for mboxMsg := range msgChan {
-					msg := &msgs.Message{
-						Side:  mboxMsg.side,
-						Phase: mboxMsg.phase,
-						Body:  mboxMsg.body,
+				for {
+					select {
+					case <-l.wake:
+					case <-done:
+						return
 					}
-					sendMsg(msg)
+					for _, mboxMsg := range l.take() {
+						msg := &msgs.Message{
+							Side:  mboxMsg.side,
+							Phase: mboxMsg.phase,
+							Body:  mboxMsg.body,
+						}
+						sendMsg(msg)
+					}
 				}
 			}()
 
@@ -393,6 +432,13 @@ func (ts *TestServer) handleWS(w http.ResponseWriter, r *http.Request) {
 			sendMsg(&msgs.ReleasedResp{})
 		case *msgs.Add:
 			ackMsg(m.ID)
+
+			// As the Python server does. A client may add a message
+			// before it has read the refusal of its open.
+			if openMailbox == nil {
+				errMsg(m.ID, m, errors.New("must open mailbox before adding"))
+				continue
+			}
 
 			openMailbox.Add(sideID, m)
 
