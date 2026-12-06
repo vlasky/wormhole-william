@@ -314,6 +314,9 @@ type msgCollector struct {
 	closed  bool
 	endErr  error
 	done    chan error
+	// held is what had arrived for nobody yet when an error ended the
+	// collector: it is still handed out, once, to whoever asks for it.
+	held map[collectType]collectable
 }
 
 // errCollectorClosed is what waitFor returns once the collector has been
@@ -369,20 +372,27 @@ func (c *msgCollector) waitFor(msg collectable) error {
 		result:     make(chan collectResult, 1),
 	}
 
+	var result collectResult
 	select {
 	case <-c.done:
-		// the same answer every time, whoever asks
+		// what arrived first, or the same answer every time, whoever
+		// asks
 		c.closeMu.Lock()
 		err := c.endErr
+		result.result = c.held[msg.Type()]
+		delete(c.held, msg.Type())
 		c.closeMu.Unlock()
+		if result.result != nil {
+			break
+		}
 		if err != nil {
 			return err
 		}
 		return errCollectorClosed
 	case c.subscribe <- &sub:
+		result = <-sub.result
 	}
 
-	result := <-sub.result
 	if result.err != nil {
 		return result.err
 	}
@@ -419,6 +429,9 @@ func (c *msgCollector) collect(ctx context.Context, ch <-chan rendezvous.Mailbox
 	waiters := make(map[collectType]*collectSubscription)
 
 	errorResult := func(e error) {
+		c.closeMu.Lock()
+		c.held = pendingMsgs
+		c.closeMu.Unlock()
 		c.closeWithErr(e)
 
 		for t, waiter := range waiters {

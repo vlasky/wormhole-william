@@ -427,6 +427,39 @@ func TestCollectorAfterConnectionLoss(t *testing.T) {
 	}
 }
 
+// An answer that arrived before a message that ends the collector, one that
+// makes no sense here, is still handed to whoever asks for it afterwards:
+// the transfer has been made. Whoever asks for something that did not come
+// is given the error. The answer used to be lost with the collector.
+func TestCollectorKeepsAHeldAnswerWhenItEnds(t *testing.T) {
+	sharedKey := make([]byte, 32)
+	side := "0123456789abcdef"
+
+	ch := make(chan rendezvous.MailboxEvent, 2)
+	ch <- rendezvous.MailboxEvent{Side: side, Phase: "0", Body: sealedAnswer(t, sharedKey, side, "0")}
+	ch <- rendezvous.MailboxEvent{Side: "nobody", Phase: "junk", Body: "00"}
+
+	collector := newMsgCollector(sharedKey)
+	defer collector.close()
+	go collector.collect(context.Background(), ch)
+
+	// Both are dealt with once the collector has ended.
+	const junk = "got unexpected phase: junk"
+	if err := collector.waitForEnd(); err == nil || err.Error() != junk {
+		t.Fatalf("the collector ended with %v, want %q", err, junk)
+	}
+
+	var answer answerMsg
+	if err := collector.waitFor(&answer); err != nil || answer.MessageAck != "ok" {
+		t.Fatalf("waiting for the answer that had arrived returned %v, %+v", err, answer)
+	}
+	for _, want := range []collectable{&answerMsg{}, &offerMsg{}} {
+		if err := collector.waitFor(want); err == nil || err.Error() != junk {
+			t.Fatalf("waiting for a %T that is not held returned %v, want %q", want, err, junk)
+		}
+	}
+}
+
 // With an answer held and the connection then lost, someone who asks for
 // something else is told, and not left waiting behind the held answer.
 func TestCollectorWithAHeldMessageStillReportsTheLoss(t *testing.T) {
