@@ -23,6 +23,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math/rand"
@@ -39,6 +40,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/crypto/nacl/secretbox"
 )
 
 const (
@@ -66,6 +69,8 @@ const (
 	kText200k  = "text-200k"
 	kText8M    = "text-under-8m"       // lines of text, as a person would send
 	kText8MRaw = "text-under-8m-plain" // no character that JSON escapes
+	kTextAtLim = "text-at-limit"       // the largest text the library will send
+	kTextOver  = "text-over-limit"     // one byte more
 	kOddName   = "odd-name-file"
 	k20MB      = "20mb-file"
 )
@@ -74,8 +79,9 @@ const (
 const (
 	scOK        = "ok"
 	scWrongCode = "wrong-code"
-	scReject    = "reject" // the receiver refuses the file
-	scCancel    = "cancel" // the peer is killed mid-transfer
+	scReject    = "reject"    // the receiver refuses the file
+	scCancel    = "cancel"    // the peer is killed mid-transfer
+	scTooLarge  = "too-large" // the library refuses to send the text
 )
 
 // Direction, from the library's point of view.
@@ -116,7 +122,7 @@ func (c interopCase) timeBound() time.Duration {
 		return c.bound
 	}
 	switch c.kind {
-	case k5MB, kText8M, kText8MRaw, k20MB:
+	case k5MB, kText8M, kText8MRaw, kTextAtLim, kTextOver, k20MB:
 		return 120 * time.Second
 	}
 	return 60 * time.Second
@@ -155,10 +161,14 @@ func interopCases() []interopCase {
 
 		{peer: pyPeer, libSends: libSends, kind: kText200k, scenario: scOK},
 		{peer: pyPeer, libSends: libReceives, kind: kText200k, scenario: scOK},
-		{peer: pyPeer, libSends: libSends, kind: kText8M, scenario: scOK},
+		{peer: pyPeer, libSends: libSends, kind: kText8M, scenario: scTooLarge},
 		{peer: pyPeer, libSends: libReceives, kind: kText8M, scenario: scOK},
 		{peer: goPeer, libSends: libSends, kind: kText200k, scenario: scOK},
-		{peer: goPeer, libSends: libSends, kind: kText8M, scenario: scOK},
+		{peer: goPeer, libSends: libSends, kind: kText8M, scenario: scTooLarge},
+		{peer: pyPeer, libSends: libSends, kind: kTextAtLim, scenario: scOK},
+		{peer: pyPeer, libSends: libSends, kind: kTextOver, scenario: scTooLarge},
+		{peer: goPeer, libSends: libSends, kind: kTextAtLim, scenario: scOK},
+		{peer: goPeer, libSends: libSends, kind: kTextOver, scenario: scTooLarge},
 		{peer: pyPeer, libSends: libSends, kind: kText8MRaw, scenario: scOK},
 		{peer: pyPeer, libSends: libReceives, kind: kText8MRaw, scenario: scOK},
 		{peer: goPeer, libSends: libSends, kind: kText8MRaw, scenario: scOK},
@@ -171,20 +181,17 @@ func interopCases() []interopCase {
 	}...)
 }
 
-// knownFailures maps a case name to what goes wrong in it. The three below
-// are one fault: the 8 MiB - 4 KiB text has a newline every 38 bytes, which
-// JSON escapes to two bytes, so its message comes to about 17.2 MB hex
-// encoded, over the 16 MiB rendezvous read limit. The same length with no
-// character that JSON escapes (text-under-8m-plain) passes. A known case
+// knownFailures maps a case name to what goes wrong in it. A known case
 // that fails is skipped with the failures in the log, so that the job stays
 // green; one that passes is logged.
 var knownFailures = map[string]string{
-	"python/lib-sends/text-under-8m/direct/ok": "library: the text's mailbox message, JSON escaped and hex encoded, is over the " +
-		"16 MiB rendezvous read limit; the server echoes it to the library, whose read fails, so SendText reports " +
-		"failure although Python has printed the text",
-	"python/lib-receives/text-under-8m/direct/ok": "library: Receive fails on the 16 MiB rendezvous read limit; the Python " +
-		"sender is told nothing and waits for an answer until it is killed",
-	"go/lib-sends/text-under-8m/direct/ok": "library: both library sides fail on the 16 MiB rendezvous read limit",
+	// The 8 MiB - 4 KiB text has a newline every 38 bytes, which JSON
+	// escapes to two bytes, so its message comes to about 17.2 MB hex
+	// encoded. The library refuses to send that (the too-large cases), but
+	// Python sends it.
+	"python/lib-receives/text-under-8m/direct/ok": "outside the library's control: the Python sender sends a message " +
+		"larger than the library's 16 MiB rendezvous read limit; Receive fails with 'read limited at 16777217 bytes' " +
+		"and the Python sender, never answered, waits until it is killed",
 }
 
 // TestInterop runs every case of interopCases, one at a time: the relay
@@ -310,6 +317,31 @@ type payload struct {
 	isDir  bool
 }
 
+// maxAddBody is rendezvous.maxAddBodySize, the largest body the library's
+// AddMessage sends: 16 MiB, its read limit, less 4096 for the fields the
+// server adds when it passes the message on.
+const maxAddBody = 16<<20 - 4096
+
+// encodedTextSize is the length of the body SendText gives AddMessage for
+// text, built as the library builds it: the JSON of the offer
+// (WriteAppData), sealed with secretbox, which adds a 16 byte tag, after a
+// 24 byte nonce (sendEncryptedMessage), hex encoded, which doubles it.
+func encodedTextSize(text string) int {
+	j, err := json.Marshal(&genericMessage{Offer: &offerMsg{Message: &text}})
+	if err != nil {
+		panic(err)
+	}
+	return 2 * (24 + secretbox.Overhead + len(j))
+}
+
+// maxSendableText is the length of the longest text, of characters JSON
+// does not escape, whose body is within maxAddBody: the JSON of an empty
+// text's offer is the fixed part, and each further character adds one byte
+// before hex encoding.
+func maxSendableText() int {
+	return maxAddBody/2 - 24 - secretbox.Overhead - (encodedTextSize("")/2 - 24 - secretbox.Overhead)
+}
+
 // size is the number of payload bytes: the file, or the files of the tree.
 func (p payload) size() int64 {
 	if !p.isDir {
@@ -334,6 +366,10 @@ func payloadFor(kind string) payload {
 		return payload{isText: true, text: repeatTo("abcdefghijklmnopqrstuvwxyz 0123456789\n", 8<<20-4096)}
 	case kText8MRaw:
 		return payload{isText: true, text: repeatTo("abcdefghijklmnopqrstuvwxyz 0123456789 ", 8<<20-4096)}
+	case kTextAtLim:
+		return payload{isText: true, text: repeatTo("abcdefghijklmnopqrstuvwxyz 0123456789 ", maxSendableText())}
+	case kTextOver:
+		return payload{isText: true, text: repeatTo("abcdefghijklmnopqrstuvwxyz 0123456789 ", maxSendableText()+1)}
 	case kSmall:
 		return payload{name: "small.bin", data: randBytes(1, 1000)}
 	case k5MB:
@@ -400,6 +436,15 @@ func (env *interopEnv) run(t *testing.T, c interopCase) {
 	pl := payloadFor(c.kind)
 	if c.peer == rsPeer && pl.isText {
 		t.Skip("wormhole-rs sends and receives files and directories only, not text messages")
+	}
+
+	if c.kind == kTextAtLim || c.kind == kTextOver {
+		// The boundary pair has to straddle the limit, or it tests nothing.
+		n := encodedTextSize(pl.text)
+		t.Logf("%d byte text, %d byte body, limit %d", len(pl.text), n, maxAddBody)
+		if (c.kind == kTextAtLim) != (n <= maxAddBody) {
+			t.Fatalf("the %s text's body is %d bytes, on the wrong side of %d", c.kind, n, maxAddBody)
+		}
 	}
 
 	testDisableLocalListener = c.relay
@@ -539,6 +584,7 @@ func (r *caseRun) libSend() {
 	}
 
 	peer = r.startPeerReceive(ctx, outDir, c.scenario != scReject)
+	peerAt := time.Now()
 	close(peerStarted)
 
 	var res SendResult
@@ -577,6 +623,22 @@ func (r *caseRun) libSend() {
 		}
 		if n := entries(outDir); c.scenario == scReject && n != 0 {
 			r.f.add("peer rejected the file but wrote %d entries", n)
+		}
+	case scTooLarge:
+		r.t.Logf("peer's last words: %s", lastLines(peer.stderr.String(), 2))
+		if res.OK || res.Error == nil || !strings.Contains(res.Error.Error(), "too large to send") {
+			r.f.add("library send: OK=%v err=%v, wanted an error containing %q", res.OK, res.Error, "too large to send")
+		}
+		if d := resAt.Sub(peerAt); d > 10*time.Second {
+			r.f.add("library took %v after the receiver started to refuse the text", d)
+		}
+		if peerHung {
+			r.f.add("peer did not end within 15 s of the library's refusal; %s", peer.output())
+		} else if peerErr == nil {
+			r.f.add("peer receive succeeded although the text was refused; %s", peer.output())
+		}
+		if out := peer.stdout.String(); strings.Contains(out, "abcdefghij") {
+			r.f.add("peer printed part of the refused text: %d bytes %q", len(out), clip(out))
 		}
 	case scCancel:
 		k, _ := killedAt.Load().(time.Time)
