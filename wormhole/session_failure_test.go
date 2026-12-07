@@ -32,7 +32,7 @@ func lessUnderRace(n, less int) int {
 // safetyLimit is how long a test waits for something that happens unless
 // the library is at fault. It is no measure of speed, and is far longer than
 // anything takes on a slow machine.
-const safetyLimit = 2 * time.Minute
+const safetyLimit = 30 * time.Second
 
 // farOff is a time limit of the library that a test is not about, set
 // beyond safetyLimit so that the test can never run into it.

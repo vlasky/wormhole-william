@@ -1509,7 +1509,7 @@ func TestMessageOverTheLimitEndsTheConnection(t *testing.T) {
 // safetyLimit is how long a test waits for something that happens unless
 // the library is at fault. It is no measure of speed, and is far longer than
 // anything takes on a slow machine.
-const safetyLimit = 2 * time.Minute
+const safetyLimit = 30 * time.Second
 
 // A refusal with no text still reads as a refusal.
 func TestServerErrorWithoutText(t *testing.T) {
