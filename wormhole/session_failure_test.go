@@ -477,6 +477,9 @@ type sessionFailureCase struct {
 	// cancel marks the cases in which the failing side's context is
 	// cancelled when the fault happens.
 	cancel bool
+	// within is how much longer than usual the failing side may take to
+	// report.
+	within time.Duration
 	// underRace marks the cases that are run with the race detector too.
 	underRace bool
 }
@@ -605,7 +608,7 @@ func runSessionFailure(t *testing.T, failing, kind, how string, tc sessionFailur
 	case <-time.After(safetyLimit):
 		t.Fatalf("the %s reported nothing after its session failed", failing)
 	}
-	if took := time.Since(failedAt); took > 5*time.Second {
+	if took := time.Since(failedAt); took > 5*time.Second+tc.within {
 		t.Errorf("the %s took %v to report that its session had failed", failing, took)
 	}
 	switch {
@@ -978,10 +981,6 @@ func TestReceiverReportsASessionFailureInEveryPhase(t *testing.T) {
 // tells the sender nothing more, and closes with the mood errory. The sender
 // succeeds if the answer reached it, and is otherwise left waiting.
 func TestTextReceiverKeepsTheTextWhateverBecomesOfItsAnswer(t *testing.T) {
-	// The receiver waits no longer than this for the ack of its answer.
-	defer func(old time.Duration) { goodbyeTimeout = old }(goodbyeTimeout)
-	goodbyeTimeout = time.Second
-
 	answerAckLost := func(string) sessionFault { return sessionFault{ackLost: addOf("0")} }
 	for _, tc := range []struct {
 		how string
@@ -994,9 +993,11 @@ func TestTextReceiverKeepsTheTextWhateverBecomesOfItsAnswer(t *testing.T) {
 			peerWhenLost: always(peerSucceeds),
 		}},
 		{faultNoAck, sessionFailureCase{
-			name:  "answer never acked",
-			fault: answerAckLost,
-			peer:  always(peerSucceeds),
+			// The ack is waited for for the goodbye limit.
+			name:   "answer never acked",
+			fault:  answerAckLost,
+			peer:   always(peerSucceeds),
+			within: goodbyeTimeout,
 		}},
 		{faultRefusal, sessionFailureCase{
 			name:  "answer refused in place of its ack",
