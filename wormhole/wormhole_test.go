@@ -23,15 +23,28 @@ import (
 	"github.com/psanford/wormhole-william/rendezvous/rendezvousservertest"
 )
 
+// loopbackAddr is the address that the tests make direct connections to:
+// ::1 where the host has an IPv6 loopback, else 127.0.0.1. See TestMain.
+var loopbackAddr = "::1"
+
 // TestMain has the direct connections of the tests made to the IPv6
-// loopback address. A transfer listens on a port of every address, IPv4 and
-// IPv6 at once, and another program on the host may hold the same port for
-// IPv4 alone: connections to an IPv4 address of that port then go to it, and
-// it never answers. A transfer with no relay waited out the handshake limit
-// of five minutes that way. No IPv4-only listener can take a connection to
-// ::1.
+// loopback address where there is one. A transfer listens on a port of every
+// address, IPv4 and IPv6 at once, and another program on the host may hold
+// the same port for IPv4 alone: connections to an IPv4 address of that port
+// then go to it, and it never answers. That happened on a developer's
+// machine: an unrelated IPv4-only program held the port and took a test's
+// connections, and a transfer with no relay waited out the handshake limit
+// of five minutes. No IPv4-only listener can take a connection to ::1.
+// A host with no IPv6 loopback has the transfer listen on IPv4 alone, and
+// the tests use 127.0.0.1 there.
 func TestMain(m *testing.M) {
-	nonLocalhostAddresses = func() []string { return []string{"::1"} }
+	if l, err := net.Listen("tcp", "[::1]:0"); err != nil {
+		loopbackAddr = "127.0.0.1"
+	} else {
+		l.Close()
+	}
+	println("loopback:", loopbackAddr)
+	nonLocalhostAddresses = func() []string { return []string{loopbackAddr} }
 	os.Exit(m.Run())
 }
 
