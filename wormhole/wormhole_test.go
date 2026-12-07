@@ -43,7 +43,6 @@ func TestMain(m *testing.M) {
 	} else {
 		l.Close()
 	}
-	println("loopback:", loopbackAddr)
 	nonLocalhostAddresses = func() []string { return []string{loopbackAddr} }
 	os.Exit(m.Run())
 }
