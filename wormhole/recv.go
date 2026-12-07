@@ -52,7 +52,7 @@ func (c *Client) Receive(ctx context.Context, code string) (fr *IncomingMessage,
 		}
 		// The sender may be waiting for us, for our answer to its
 		// offer for one.
-		closeRendezvous(ctx, rc, mood, tellPeerOfFailure(clientProto, returnErr, "receiver"))
+		c.closeRendezvous(ctx, rc, mood, tellPeerOfFailure(clientProto, returnErr, "receiver"))
 	}()
 
 	_, err := rc.Connect(ctx)
@@ -145,13 +145,13 @@ func (c *Client) Receive(ctx context.Context, code string) (fr *IncomingMessage,
 		// way the sender is told nothing more, and the goodbye is said
 		// with the mood of a session that went wrong. A server that
 		// does not ack is waited for no longer than the goodbye limit.
-		answerCtx, stopAnswer := context.WithTimeout(ctx, goodbyeTimeout)
+		answerCtx, stopAnswer := context.WithTimeout(ctx, c.goodbyeLimit())
 		defer stopAnswer()
 		err = clientProto.WriteAppData(answerCtx, &answer)
 		if err != nil {
-			closeRendezvous(answerCtx, rc, rendezvous.Errory, nil)
+			c.closeRendezvous(answerCtx, rc, rendezvous.Errory, nil)
 		} else {
-			closeRendezvous(ctx, rc, rendezvous.Happy, nil)
+			c.closeRendezvous(ctx, rc, rendezvous.Happy, nil)
 		}
 
 		text := *offer.Message
@@ -221,7 +221,7 @@ func (c *Client) Receive(ctx context.Context, code string) (fr *IncomingMessage,
 		// should hear of the rejection all the same; but a server that
 		// does not answer must not keep the caller here for ever. One
 		// limit covers the message and the goodbye.
-		byeCtx, cancel := context.WithTimeout(context.Background(), goodbyeTimeout)
+		byeCtx, cancel := context.WithTimeout(context.Background(), c.goodbyeLimit())
 		defer cancel()
 
 		var errStr = "transfer rejected"
@@ -256,7 +256,7 @@ func (c *Client) Receive(ctx context.Context, code string) (fr *IncomingMessage,
 				// the same.
 				tell = tellPeerOfFailure(clientProto, initErr, "receiver")
 			}
-			closeRendezvous(ctx, rc, mood, tell)
+			c.closeRendezvous(ctx, rc, mood, tell)
 		}()
 
 		answer := &genericMessage{
@@ -355,7 +355,7 @@ func (c *Client) Receive(ctx context.Context, code string) (fr *IncomingMessage,
 		if fr.claimed.CompareAndSwap(false, true) {
 			// The sender is waiting for an answer to its offer.
 			collector.close()
-			closeRendezvous(ctx, rc, rendezvous.Errory, tellPeerOfFailure(clientProto, ctx.Err(), "receiver"))
+			c.closeRendezvous(ctx, rc, rendezvous.Errory, tellPeerOfFailure(clientProto, ctx.Err(), "receiver"))
 		}
 	})
 	keepCollector = true

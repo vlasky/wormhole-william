@@ -477,9 +477,9 @@ type sessionFailureCase struct {
 	// cancel marks the cases in which the failing side's context is
 	// cancelled when the fault happens.
 	cancel bool
-	// within is how much longer than usual the failing side may take to
-	// report.
-	within time.Duration
+	// goodbye, if set, is the goodbye limit of the failing side, which it
+	// may take to report on top of the usual time.
+	goodbye time.Duration
 	// underRace marks the cases that are run with the race detector too.
 	underRace bool
 }
@@ -525,8 +525,10 @@ func runSessionFailure(t *testing.T, failing, kind, how string, tc sessionFailur
 	receiver := Client{RendezvousURL: rs.WebSocketURL(), TransitRelayAddress: relayAddr}
 	if failing == "sender" {
 		sender.RendezvousURL = proxy.url
+		sender.goodbyeTimeout = tc.goodbye
 	} else {
 		receiver.RendezvousURL = proxy.url
+		receiver.goodbyeTimeout = tc.goodbye
 	}
 
 	// the receiver's rendezvous client, for a receiver that rejects
@@ -608,7 +610,7 @@ func runSessionFailure(t *testing.T, failing, kind, how string, tc sessionFailur
 	case <-time.After(safetyLimit):
 		t.Fatalf("the %s reported nothing after its session failed", failing)
 	}
-	if took := time.Since(failedAt); took > 5*time.Second+tc.within {
+	if took := time.Since(failedAt); took > 5*time.Second+tc.goodbye {
 		t.Errorf("the %s took %v to report that its session had failed", failing, took)
 	}
 	switch {
@@ -993,11 +995,14 @@ func TestTextReceiverKeepsTheTextWhateverBecomesOfItsAnswer(t *testing.T) {
 			peerWhenLost: always(peerSucceeds),
 		}},
 		{faultNoAck, sessionFailureCase{
-			// The ack is waited for for the goodbye limit.
-			name:   "answer never acked",
-			fault:  answerAckLost,
-			peer:   always(peerSucceeds),
-			within: goodbyeTimeout,
+			// The ack is waited for for the goodbye limit, which
+			// is shortened here so as not to wait out the real one.
+			// It still covers writing the answer and the close
+			// over loopback many times over.
+			name:    "answer never acked",
+			fault:   answerAckLost,
+			peer:    always(peerSucceeds),
+			goodbye: time.Second,
 		}},
 		{faultRefusal, sessionFailureCase{
 			name:  "answer refused in place of its ack",
@@ -1119,7 +1124,7 @@ func TestOtherSideIsToldOfAnErrorOnce(t *testing.T) {
 	if err == nil || err.Error() != faultError {
 		t.Fatalf("the refusal returned %v, want %q", err, faultError)
 	}
-	closeRendezvous(ctx, rc, rendezvous.Errory, tellPeerOfFailure(cp, err, "receiver"))
+	(&Client{}).closeRendezvous(ctx, rc, rendezvous.Errory, tellPeerOfFailure(cp, err, "receiver"))
 
 	select {
 	case <-adds:

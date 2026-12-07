@@ -49,7 +49,7 @@ func (c *Client) SendText(ctx context.Context, msg string, opts ...SendOption) (
 	started := false
 	defer func() {
 		if !started {
-			closeRendezvous(ctx, rc, rendezvous.Errory, nil)
+			c.closeRendezvous(ctx, rc, rendezvous.Errory, nil)
 		}
 	}()
 
@@ -88,7 +88,7 @@ func (c *Client) SendText(ctx context.Context, msg string, opts ...SendOption) (
 				mood = rendezvous.Scary
 			}
 
-			closeRendezvous(ctx, rc, mood, tellPeerOfFailure(clientProto, returnErr, "sender"))
+			c.closeRendezvous(ctx, rc, mood, tellPeerOfFailure(clientProto, returnErr, "sender"))
 		}()
 
 		sendErr := func(err error) {
@@ -221,7 +221,7 @@ func (c *Client) sendFileDirectory(ctx context.Context, offer *offerMsg, r io.Re
 	started := false
 	defer func() {
 		if !started {
-			closeRendezvous(ctx, rc, rendezvous.Errory, nil)
+			c.closeRendezvous(ctx, rc, rendezvous.Errory, nil)
 		}
 	}()
 
@@ -260,7 +260,7 @@ func (c *Client) sendFileDirectory(ctx context.Context, offer *offerMsg, r io.Re
 				mood = rendezvous.Scary
 			}
 
-			closeRendezvous(ctx, rc, mood, tellPeerOfFailure(clientProto, returnErr, "sender"))
+			c.closeRendezvous(ctx, rc, mood, tellPeerOfFailure(clientProto, returnErr, "sender"))
 		}()
 
 		sendErr := func(err error) {

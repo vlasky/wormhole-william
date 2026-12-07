@@ -54,6 +54,11 @@ type Client struct {
 	// of band mechanism before proceeding with the file transmission.
 	// If VerifierOk returns false the transmission will be aborted.
 	VerifierOk func(verifier string) bool
+
+	// goodbyeTimeout, if set, replaces defaultGoodbyeTimeout for this
+	// client's transfers. It is for tests, which would otherwise wait out
+	// the full limit.
+	goodbyeTimeout time.Duration
 }
 
 var (
@@ -89,6 +94,13 @@ func (c *Client) wordCount() int {
 	} else {
 		return 2
 	}
+}
+
+func (c *Client) goodbyeLimit() time.Duration {
+	if c.goodbyeTimeout > 0 {
+		return c.goodbyeTimeout
+	}
+	return defaultGoodbyeTimeout
 }
 
 func (c *Client) relayAddr() string {
@@ -806,10 +818,10 @@ func nameplateFromCode(code string) (string, error) {
 	return nameplate, nil
 }
 
-// goodbyeTimeout limits the last messages to the rendezvous server when a
-// transfer ends, so that a server which has stopped answering cannot hold up
-// the caller.
-var goodbyeTimeout = 10 * time.Second
+// defaultGoodbyeTimeout limits the last messages to the rendezvous server
+// when a transfer ends, so that a server which has stopped answering cannot
+// hold up the caller.
+const defaultGoodbyeTimeout = 10 * time.Second
 
 // closeRendezvous ends the rendezvous connection, reporting mood to the
 // server. Before that it calls tell, if given, which is for a last message
@@ -823,8 +835,8 @@ var goodbyeTimeout = 10 * time.Second
 // stop is not kept waiting for the server, and a cancel that comes part-way
 // through, from a caller who cancels as soon as it has its result, does
 // not cut the goodbye short.
-func closeRendezvous(ctx context.Context, rc *rendezvous.Client, mood rendezvous.Mood, tell func(context.Context)) {
-	byeCtx, cancel := context.WithTimeout(context.Background(), goodbyeTimeout)
+func (c *Client) closeRendezvous(ctx context.Context, rc *rendezvous.Client, mood rendezvous.Mood, tell func(context.Context)) {
+	byeCtx, cancel := context.WithTimeout(context.Background(), c.goodbyeLimit())
 	said := make(chan struct{})
 	go func() {
 		defer close(said)
