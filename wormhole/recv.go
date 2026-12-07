@@ -27,6 +27,10 @@ var testHookReceiveRendezvous func(*rendezvous.Client)
 //
 // It returns an IncomingMessage with metadata about the payload being sent.
 // To read the contents of the message call IncomingMessage.Read().
+//
+// A text message, once it has been received, is returned with a nil error
+// even if the answer to the sender could not be sent or confirmed, or ctx
+// is cancelled while that is tried.
 func (c *Client) Receive(ctx context.Context, code string) (fr *IncomingMessage, returnErr error) {
 	sideID := crypto.RandSideID()
 	appID := c.appID()
@@ -134,12 +138,21 @@ func (c *Client) Receive(ctx context.Context, code string) (fr *IncomingMessage,
 			},
 		}
 
-		err = clientProto.WriteAppData(ctx, &answer)
+		// We have the text, and the caller gets it whatever becomes of
+		// the answer, as with the reference client, which shows the
+		// text before it answers. The answer may not go out, or its ack
+		// may not come; the sender may have it all the same. Either
+		// way the sender is told nothing more, and the goodbye is said
+		// with the mood of a session that went wrong. A server that
+		// does not ack is waited for no longer than the goodbye limit.
+		answerCtx, stopAnswer := context.WithTimeout(ctx, goodbyeTimeout)
+		defer stopAnswer()
+		err = clientProto.WriteAppData(answerCtx, &answer)
 		if err != nil {
-			return nil, err
+			closeRendezvous(answerCtx, rc, rendezvous.Errory, nil)
+		} else {
+			closeRendezvous(ctx, rc, rendezvous.Happy, nil)
 		}
-
-		closeRendezvous(ctx, rc, rendezvous.Happy, nil)
 
 		text := *offer.Message
 		fr.TransferBytes = len(text)

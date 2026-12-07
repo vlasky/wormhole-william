@@ -51,6 +51,10 @@ const (
 	// the server refuses, late, the first numbered message that the side
 	// added, which it confirmed long before
 	faultLateRefusal = "late refusal"
+	// with ackLost: no ack comes, and nothing else
+	faultNoAck = "no ack"
+	// with ackLost: the server refuses the command in place of its ack
+	faultRefusal = "refusal"
 )
 
 // notTheProtocol is a frame that no rendezvous server sends.
@@ -81,6 +85,9 @@ type sessionFault struct {
 	// hold picks the messages from the other side that are kept from this
 	// side, so that it is still waiting for them when the session fails.
 	hold func(phase string) bool
+	// ackLost picks the command that is passed on to the server, but whose
+	// ack the side is not given: in its place, what how says happens.
+	ackLost func(cmd map[string]interface{}) bool
 }
 
 // faultProxy stands between one side of a transfer and the rendezvous
@@ -145,6 +152,9 @@ func newFaultProxy(t *testing.T, url string, fault sessionFault) *faultProxy {
 			// ownAcked and peerSeen record that what failAfterOwn and
 			// failAfterPeer name has happened.
 			ownAcked, peerSeen bool
+			// lostAck is the command whose ack ackLost keeps from the
+			// side.
+			lostAck map[string]interface{}
 		)
 		// fire is called with mu held, before the side is given the
 		// message that sets the fault off: what the side sends on seeing
@@ -168,6 +178,7 @@ func newFaultProxy(t *testing.T, url string, fault sessionFault) *faultProxy {
 				client.Write(ctx, websocket.MessageText, junk)
 			case faultUndecodable:
 				client.Write(ctx, websocket.MessageText, []byte(notTheProtocol))
+			case faultNoAck:
 			case faultLateRefusal:
 				mu.Lock()
 				orig := firstAdd
@@ -212,6 +223,7 @@ func newFaultProxy(t *testing.T, url string, fault sessionFault) *faultProxy {
 				if fromPeer && phase == fault.failAfterPeer {
 					peerSeen = true
 				}
+				ackLost := m["type"] == "ack" && lostAck != nil && m["id"] == lostAck["id"] && fire()
 				saw := ""
 				if id, _ := m["id"].(string); m["type"] == "ack" && ownAdds[id] != "" {
 					saw = "ack " + ownAdds[id]
@@ -225,6 +237,15 @@ func newFaultProxy(t *testing.T, url string, fault sessionFault) *faultProxy {
 					fire()
 				mu.Unlock()
 
+				if ackLost {
+					if fault.how == faultRefusal {
+						refusal, _ := json.Marshal(map[string]interface{}{"type": "error", "error": faultReason, "orig": lostAck})
+						client.Write(ctx, websocket.MessageText, refusal)
+					} else {
+						happen()
+					}
+					continue
+				}
 				if fromPeer && fault.hold != nil && fault.hold(phase) {
 					continue
 				}
@@ -279,6 +300,8 @@ func newFaultProxy(t *testing.T, url string, fault sessionFault) *faultProxy {
 				fire()
 			} else if fault.failAfterOwn != nil && fault.failAfterOwn(m) {
 				ackID, _ = m["id"].(string)
+			} else if fault.ackLost != nil && fault.ackLost(m) {
+				lostAck = m
 			}
 			mu.Unlock()
 
@@ -444,6 +467,16 @@ type sessionFailureCase struct {
 	peerWhenLost func(kind string) string
 	// succeeds marks the cases in which the failing side reports success.
 	succeeds bool
+	// errory marks the cases in which the failing side reports success,
+	// but closes with the mood errory: its last message was not confirmed.
+	errory bool
+	// afterFailure marks the cases in which the receiver takes the offer
+	// only once its rendezvous client knows that the session has failed:
+	// its VerifierOk waits until then.
+	afterFailure bool
+	// cancel marks the cases in which the failing side's context is
+	// cancelled when the fault happens.
+	cancel bool
 	// underRace marks the cases that are run with the race detector too.
 	underRace bool
 }
@@ -506,9 +539,18 @@ func runSessionFailure(t *testing.T, failing, kind, how string, tc sessionFailur
 	sent := make(chan sessionOutcome, 1)
 	received := make(chan sessionOutcome, 1)
 
-	sendCtx, recvCtx := ctx, peerCtx
+	failCtx, failCancel := context.WithCancel(ctx)
+	defer failCancel()
+	sendCtx, recvCtx := failCtx, peerCtx
 	if failing == "receiver" {
-		sendCtx, recvCtx = peerCtx, ctx
+		sendCtx, recvCtx = peerCtx, failCtx
+	}
+	if tc.afterFailure {
+		receiver.VerifierOk = func(string) bool {
+			<-proxy.fired
+			waitFailureKnown(ctx, rc)
+			return true
+		}
 	}
 	code, resultCh, err := startSend(sendCtx, &sender, kind)
 	if err != nil {
@@ -553,6 +595,9 @@ func runSessionFailure(t *testing.T, failing, kind, how string, tc sessionFailur
 		t.Fatal("the transfer did not get as far as the point where the session fails")
 	}
 	failedAt := time.Now()
+	if tc.cancel {
+		failCancel()
+	}
 
 	var outcome sessionOutcome
 	select {
@@ -592,7 +637,7 @@ func runSessionFailure(t *testing.T, failing, kind, how string, tc sessionFailur
 	} else {
 		closeCmd, notices := proxy.goodbye(t)
 		wantMood := "errory"
-		if tc.succeeds {
+		if tc.succeeds && !tc.errory {
 			wantMood = "happy"
 		}
 		if closeCmd["mood"] != wantMood {
@@ -922,6 +967,75 @@ func TestReceiverReportsASessionFailureInEveryPhase(t *testing.T) {
 			peer:      always(receiverGone),
 		},
 	})
+}
+
+// A receiver of a text message has the text once it has the offer, and
+// returns it whatever becomes of its answer: when the connection to the
+// server is lost once the answer has been written, when the server never
+// acks the answer, refuses it in place of the ack, or sends something that is
+// not the protocol in place of the ack, when the answer cannot be sent at
+// all, and when the receiver is cancelled while it waits for the ack. It
+// tells the sender nothing more, and closes with the mood errory. The sender
+// succeeds if the answer reached it, and is otherwise left waiting.
+func TestTextReceiverKeepsTheTextWhateverBecomesOfItsAnswer(t *testing.T) {
+	// The receiver waits no longer than this for the ack of its answer.
+	defer func(old time.Duration) { goodbyeTimeout = old }(goodbyeTimeout)
+	goodbyeTimeout = time.Second
+
+	answerAckLost := func(string) sessionFault { return sessionFault{ackLost: addOf("0")} }
+	for _, tc := range []struct {
+		how string
+		sessionFailureCase
+	}{
+		{faultLost, sessionFailureCase{
+			name:         "connection lost once the answer is written",
+			fault:        answerAckLost,
+			peer:         always(peerSucceeds),
+			peerWhenLost: always(peerSucceeds),
+		}},
+		{faultNoAck, sessionFailureCase{
+			name:  "answer never acked",
+			fault: answerAckLost,
+			peer:  always(peerSucceeds),
+		}},
+		{faultRefusal, sessionFailureCase{
+			name:  "answer refused in place of its ack",
+			fault: answerAckLost,
+			peer:  always(peerSucceeds),
+		}},
+		{faultUndecodable, sessionFailureCase{
+			name:  "not the protocol in place of the ack",
+			fault: answerAckLost,
+			peer:  always(peerSucceeds),
+		}},
+		{faultStrayError, sessionFailureCase{
+			name: "session failed before the answer",
+			fault: func(string) sessionFault {
+				return sessionFault{failAfterPeer: "0"}
+			},
+			afterFailure: true,
+			peer:         always(peerNotTold),
+		}},
+		{faultLost, sessionFailureCase{
+			name: "connection lost before the answer",
+			fault: func(string) sessionFault {
+				return sessionFault{failAfterPeer: "0"}
+			},
+			afterFailure: true,
+			peer:         always(peerNotTold),
+		}},
+		{faultNoAck, sessionFailureCase{
+			name:   "cancelled while waiting for the ack",
+			fault:  answerAckLost,
+			cancel: true,
+			peer:   always(peerSucceeds),
+		}},
+	} {
+		tc.kinds, tc.succeeds, tc.errory = "text", true, true
+		t.Run(tc.name, func(t *testing.T) {
+			runSessionFailure(t, "receiver", "text", tc.how, tc.sessionFailureCase)
+		})
+	}
 }
 
 // wsServer runs handle for each websocket connection made to it.
