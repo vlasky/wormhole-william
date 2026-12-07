@@ -1,0 +1,68 @@
+name: Interop
+
+# The library against the real Python mailbox server and transit relay,
+# with the Python and Rust clients as the other side, all on localhost.
+# See scripts/interop.sh and wormhole/interop_test.go.
+
+on:
+  push:
+    branches: [wip/interop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  interop:
+    name: Python and Rust clients
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PY_CLIENT: magic-wormhole==0.25.0
+      PY_MAILBOX: magic-wormhole-mailbox-server==0.8.0
+      PY_RELAY: magic-wormhole-transit-relay==0.5.0
+      RS_VERSION: "0.8.1"
+      RS_SHA256: bc5f2491fa483237a7f2b194b1083a21c47b76513a72695dc8cefd55602db1a4
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Install the Python servers and client
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --disable-pip-version-check "$PY_CLIENT" "$PY_MAILBOX" "$PY_RELAY"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+      - name: Install the Rust client (release binary)
+        run: |
+          url="https://github.com/magic-wormhole/magic-wormhole.rs/releases/download/$RS_VERSION/magic-wormhole-cli-x86_64-unknown-linux-gnu.tgz"
+          curl -fsSL -o "$RUNNER_TEMP/wormhole-rs.tgz" "$url"
+          echo "$RS_SHA256  $RUNNER_TEMP/wormhole-rs.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/wormhole-rs.tgz" -C "$RUNNER_TEMP/bin" wormhole-rs
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      # From here on the public servers' names resolve to a loopback address
+      # on which the tests listen: a client that fell back to its defaults
+      # fails the job instead of reaching them. stun.piegames.de is the STUN
+      # server that wormhole-rs asks for its address.
+      - name: Point the public server names at a tripwire
+        run: |
+          echo "127.0.0.9 relay.magic-wormhole.io transit.magic-wormhole.io stun.piegames.de" | sudo tee -a /etc/hosts
+          getent hosts relay.magic-wormhole.io transit.magic-wormhole.io stun.piegames.de
+
+      - name: Versions
+        run: |
+          go version
+          wormhole --version
+          wormhole-rs --version
+          twist --version
+
+      - name: Run the interop tests
+        run: scripts/interop.sh
