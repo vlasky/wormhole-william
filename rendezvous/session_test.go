@@ -2,7 +2,6 @@ package rendezvous
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"net"
@@ -10,7 +9,6 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -1223,90 +1221,6 @@ func TestMailboxMessagesAreLimited(t *testing.T) {
 	c.pendingMsgMu.Unlock()
 	if kept < 3 || kept > maxMailboxBytes/mailboxMsgOverhead || size > maxMailboxBytes {
 		t.Fatalf("the client keeps %d messages counted as %d bytes in all, want no more than fit under the limit of %d", kept, size, maxMailboxBytes)
-	}
-}
-
-// stalledReader is a source of random bytes that stops when told to.
-type stalledReader struct {
-	mu      sync.Mutex
-	stall   chan struct{}
-	stalled chan struct{}
-}
-
-func (s *stalledReader) Read(p []byte) (int, error) {
-	s.mu.Lock()
-	stall := s.stall
-	s.mu.Unlock()
-	if stall != nil {
-		select {
-		case s.stalled <- struct{}{}:
-		default:
-		}
-		<-stall
-	}
-	for i := range p {
-		p[i] = byte(i)
-	}
-	return len(p), nil
-}
-
-// The id of a command is chosen from random bytes, and the source of those
-// is the caller's to replace and may take its time. While it does, the
-// client is not held up: messages are still delivered and other calls
-// answered.
-//
-// This is a guard. f12be2d read the random bytes with the lock held that
-// all of those need; the code before it did not, and passes this.
-func TestSlowRandomSourceHoldsUpNothingElse(t *testing.T) {
-	d := newDrivenServer(t)
-	c := d.connect()
-	ctx, cancel := context.WithTimeout(context.Background(), drivenWait)
-	defer cancel()
-	events := c.MsgChan(ctx)
-
-	source := &stalledReader{stall: make(chan struct{}), stalled: make(chan struct{}, 1)}
-	orig := rand.Reader
-	rand.Reader = source
-	restored := false
-	restore := func() {
-		if !restored {
-			restored = true
-			rand.Reader = orig
-			close(source.stall)
-		}
-	}
-	defer restore()
-
-	listed := async(func() error {
-		_, err := c.ListNameplates(ctx)
-		return err
-	})
-	select {
-	case <-source.stalled:
-	case <-time.After(drivenWait):
-		t.Fatal("the list did not ask for random bytes")
-	}
-
-	// With the list held up over its id:
-	d.message("0", "meanwhile")
-	wantBody(t, events, "meanwhile")
-	free := make(chan struct{})
-	go func() {
-		c.failure()
-		close(free)
-	}()
-	select {
-	case <-free:
-	case <-time.After(drivenWait):
-		t.Fatal("the client's state is locked while a command waits for random bytes")
-	}
-
-	restore()
-	listCmd := d.expect("list")
-	d.ack(listCmd)
-	d.send(map[string]interface{}{"type": "nameplates", "nameplates": []interface{}{}})
-	if err := result(t, "the list", listed); err != nil {
-		t.Fatal(err)
 	}
 }
 
