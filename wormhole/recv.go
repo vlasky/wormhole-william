@@ -19,8 +19,11 @@ import (
 	"github.com/psanford/wormhole-william/rendezvous"
 )
 
-// testHookReceiveRendezvous, if set, is given the rendezvous client of each
-// Receive. Only tests set it.
+// testHookReceiveRendezvous exists for tests only, and nothing else sets it.
+// If set, it is given the rendezvous client of each Receive. Some tests
+// need to wait until that client has learnt that its session failed, and
+// only the client can tell them: when the connection to the server is
+// lost, nothing on the wire shows when the client has noticed.
 var testHookReceiveRendezvous func(*rendezvous.Client)
 
 // Receive receives a message sent by a wormhole client.
