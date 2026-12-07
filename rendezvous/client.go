@@ -266,6 +266,11 @@ func (c clientState) String() string {
 // server.
 const maxMessageSize = 16 << 20
 
+// maxAddBodySize is the largest body AddMessage will send: what fits in a
+// message of maxMessageSize once the server has wrapped it in the fields it
+// adds when it passes the message on.
+const maxAddBodySize = maxMessageSize - 4096
+
 // maxMailboxBytes is how much the other side's messages may come to in all.
 // They are all kept, see mailboxMsgs, so without a limit a server could
 // have the client hold any amount. A transfer needs a handful of messages
@@ -649,6 +654,14 @@ func (c *Client) ListNameplates(ctx context.Context) ([]string, error) {
 // Once the session has failed, see MsgChan, the message is not sent and the
 // failure is returned.
 func (c *Client) AddMessage(ctx context.Context, phase, body string) error {
+	if len(body) > maxAddBodySize {
+		// The server sends every message back to the side that added
+		// it, so one over our own limit would end our own connection,
+		// and the other side, if it is this library, could not read it
+		// either. Nothing has been sent.
+		return &notSentError{fmt.Errorf("message is too large to send: %d bytes, and the limit is %d", len(body), maxAddBodySize)}
+	}
+
 	addReq := msgs.Add{
 		Phase: phase,
 		Body:  body,

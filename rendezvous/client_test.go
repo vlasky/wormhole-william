@@ -1789,3 +1789,43 @@ func TestRequestIDSelectionEnds(t *testing.T) {
 		t.Fatalf("the command was sent with the id %q, want the free one, %s", id, free)
 	}
 }
+
+// A message too large for this client to read back is not sent: the server
+// echoes every message to the side that added it, so sending one would end
+// the connection. One of the largest size allowed goes out and comes back.
+func TestMessageTooLargeToSendIsRefused(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), safetyLimit)
+	defer cancel()
+
+	ts := rendezvousservertest.NewServer()
+	defer ts.Close()
+
+	c := NewClient(ts.WebSocketURL(), "side0", "appid0")
+	if _, err := c.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx, Happy)
+	nameplate, err := c.CreateMailbox(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = nameplate
+
+	tooLarge := strings.Repeat("a", maxAddBodySize+1)
+	err = c.AddMessage(ctx, "0", tooLarge)
+	if err == nil || !strings.Contains(err.Error(), "too large to send") {
+		t.Fatalf("adding a message over the limit returned %v, want a too-large error", err)
+	}
+	if !notSent(err) {
+		t.Fatalf("the error for a message over the limit is not marked as not sent: %v", err)
+	}
+
+	// The connection is still good, and the largest message is accepted
+	// and read back without ending it.
+	if err := c.AddMessage(ctx, "1", tooLarge[:maxAddBodySize]); err != nil {
+		t.Fatalf("adding a message of the largest size allowed: %v", err)
+	}
+	if _, err := c.ListNameplates(ctx); err != nil {
+		t.Fatalf("a request after the largest message: %v", err)
+	}
+}
