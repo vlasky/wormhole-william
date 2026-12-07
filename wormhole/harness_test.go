@@ -300,10 +300,6 @@ var hKnownFailures = []struct {
 	scenarios *regexp.Regexp
 	finding   string
 }{
-	{regexp.MustCompile(`^text/[a-z]+/mbox/r/s2c:ack:add:answer/(drop|stall|corrupt|truncate|oversize|refuse|refuse-wrong-orig|refuse-no-orig|wrong-ack-id)$`),
-		"a text receiver that has sent its answer and does not get the server's ack for it returns an error and no text, while the sender, which has the answer, reports success"},
-	{regexp.MustCompile(`^text/[a-z]+/mbox/(r/(c2s:add:answer|s2c:ack:add:answer|s2c:echo:answer)|s/s2c:msg:answer)/cancel-r$`),
-		"a text receiver that is cancelled after its answer has gone out, and before the server's ack for it is in, returns context.Canceled and no text, while the sender reports success"},
 	{regexp.MustCompile(`^(file|dir|empty)/[a-z]+/(mbox/r/(c2s:close|s2c:ack:close|s2c:closed)|transit/(r/ack|s/go|s/record:[0-9]))/cancel-s$`),
 		"a sender that is cancelled while it sends the file or waits for its acknowledgement reports \"use of closed network connection\", not context.Canceled"},
 	// A rejection still goes through when it is the receiver's version
