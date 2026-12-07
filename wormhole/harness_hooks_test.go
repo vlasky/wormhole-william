@@ -8,10 +8,10 @@ package wormhole
 // nowhere else. The fuzz tests and two of the flood tests call the parsers
 // directly, and list what they use at the top of their own files.
 //
-// Used here, all of them package variables that the library's own tests
-// also set:
+// Used here, all of them names that the library's own tests also set:
 //
-//	wormhole:    goodbyeTimeout, directConnectTimeout, relayConnectTimeout,
+//	wormhole:    Client.goodbyeTimeout (a field, set by hClient),
+//	             directConnectTimeout, relayConnectTimeout,
 //	             relayPairTimeout, transitHandshakeTimeout,
 //	             testDisableLocalListener, nonLocalhostAddresses
 //	rendezvous:  closeTimeout, writeTimeout, cancelGrace (by go:linkname)
@@ -50,14 +50,22 @@ func hQuiesce(t testing.TB) {
 	}
 }
 
+// hClient returns c with its goodbye limit set to goodbye in place of the
+// library's ten seconds. The limit is a field of each client, not a package
+// variable, so every client a harness transfer uses is made through here.
+func hClient(c *Client, goodbye time.Duration) *Client {
+	c.goodbyeTimeout = goodbye
+	return c
+}
+
 // hSetup points the library at nothing outside this machine and makes its
-// time limits short, for the test's duration. mode is "relay" or "direct".
+// time limits short, for the test's duration; the goodbye limit, which is
+// set per client, is shortened by hClient. mode is "relay" or "direct".
 func hSetup(t testing.TB, mode string) {
 	t.Helper()
 	hQuiesce(t)
 
 	origURL, origRelay := DefaultRendezvousURL, DefaultTransitRelayAddress
-	origGoodbye := goodbyeTimeout
 	origClose, origWrite, origGrace := rendezvousCloseTimeout, rendezvousWriteTimeout, rendezvousCancelGrace
 	origDirect, origRelayConnect, origPair, origHandshake := directConnectTimeout, relayConnectTimeout, relayPairTimeout, transitHandshakeTimeout
 	origListener, origAddrs := testDisableLocalListener, nonLocalhostAddresses
@@ -66,7 +74,6 @@ func hSetup(t testing.TB, mode string) {
 	DefaultRendezvousURL = "ws://127.0.0.1:1/unused"
 	DefaultTransitRelayAddress = ""
 
-	goodbyeTimeout = hShort
 	rendezvousCloseTimeout, rendezvousWriteTimeout, rendezvousCancelGrace = hShort, hShort, hShort
 	directConnectTimeout = 400 * time.Millisecond
 	relayConnectTimeout = time.Second
@@ -91,7 +98,6 @@ func hSetup(t testing.TB, mode string) {
 	t.Cleanup(func() {
 		hQuiesce(t)
 		DefaultRendezvousURL, DefaultTransitRelayAddress = origURL, origRelay
-		goodbyeTimeout = origGoodbye
 		rendezvousCloseTimeout, rendezvousWriteTimeout, rendezvousCancelGrace = origClose, origWrite, origGrace
 		directConnectTimeout, relayConnectTimeout, relayPairTimeout, transitHandshakeTimeout = origDirect, origRelayConnect, origPair, origHandshake
 		testDisableLocalListener, nonLocalhostAddresses = origListener, origAddrs

@@ -544,8 +544,8 @@ func hRun(scn hScenario, leaks bool) *hResult {
 		}
 	}
 
-	sender := &Client{RendezvousURL: mb.URL("s"), TransitRelayAddress: relayAddr}
-	receiver := &Client{RendezvousURL: mb.URL("r"), TransitRelayAddress: relayAddr}
+	sender := hClient(&Client{RendezvousURL: mb.URL("s"), TransitRelayAddress: relayAddr}, hShort)
+	receiver := hClient(&Client{RendezvousURL: mb.URL("r"), TransitRelayAddress: relayAddr}, hShort)
 
 	var sCall, rCall atomic.Value
 	sCall.Store("")

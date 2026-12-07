@@ -404,17 +404,15 @@ func FuzzReceiveOffer(f *testing.F) {
 		f.Add([]byte(offer), []byte(offer))
 	}
 
-	origGoodbye := goodbyeTimeout
+	const goodbye = 200 * time.Millisecond
 	origClose, origWrite, origGrace := rendezvousCloseTimeout, rendezvousWriteTimeout, rendezvousCancelGrace
-	goodbyeTimeout = 200 * time.Millisecond
-	rendezvousCloseTimeout, rendezvousWriteTimeout, rendezvousCancelGrace = goodbyeTimeout, goodbyeTimeout, goodbyeTimeout
+	rendezvousCloseTimeout, rendezvousWriteTimeout, rendezvousCancelGrace = goodbye, goodbye, goodbye
 	origRelay := DefaultTransitRelayAddress
 	DefaultTransitRelayAddress = ""
 	mb := faultnet.NewMailbox()
 	f.Cleanup(func() {
 		mb.Close()
 		hQuiesce(f)
-		goodbyeTimeout = origGoodbye
 		rendezvousCloseTimeout, rendezvousWriteTimeout, rendezvousCancelGrace = origClose, origWrite, origGrace
 		DefaultTransitRelayAddress = origRelay
 	})
@@ -466,7 +464,7 @@ func FuzzReceiveOffer(f *testing.F) {
 		got := make(chan outcome, 1)
 		began := time.Now()
 		go func() {
-			c := &Client{RendezvousURL: mb.URL("r")}
+			c := hClient(&Client{RendezvousURL: mb.URL("r")}, goodbye)
 			msg, err := c.Receive(ctx, code)
 			got <- outcome{msg, err}
 		}()
@@ -512,7 +510,7 @@ func FuzzReceiveOffer(f *testing.F) {
 			if err != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
 				t.Logf("Reject: %v", err)
 			}
-		case <-time.After(goodbyeTimeout + bound):
+		case <-time.After(goodbye + bound):
 			t.Fatalf("Reject had not returned %v after its limit", bound)
 		}
 		<-sent

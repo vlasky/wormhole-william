@@ -45,8 +45,8 @@ func hPairOnce(mb *faultnet.Mailbox, relay *faultnet.Relay, a, b string, payload
 	defer scancel()
 	defer rcancel()
 
-	sender := &Client{RendezvousURL: mb.URL("s"), TransitRelayAddress: relay.Addr()}
-	receiver := &Client{RendezvousURL: mb.URL("r"), TransitRelayAddress: relay.Addr()}
+	sender := hClient(&Client{RendezvousURL: mb.URL("s"), TransitRelayAddress: relay.Addr()}, hShort)
+	receiver := hClient(&Client{RendezvousURL: mb.URL("r"), TransitRelayAddress: relay.Addr()}, hShort)
 
 	code, resultCh, err := sender.SendFile(sctx, "pair.bin", bytes.NewReader(payload))
 	if err != nil {
